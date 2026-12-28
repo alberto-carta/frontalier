@@ -3,7 +3,7 @@
 *Working note. The code is the reference: `src/frontalier/local_model.py`,
 `src/frontalier/analysis.py`, `src/frontalier/operators.py`. Numbers quoted
 below come from `NiO/WANNIER_NOTES.md` (pd-square Wannierisation) and
-`tests/test_integration.py`.*
+`tests/integration/frontalier/`.*
 
 ---
 
@@ -396,19 +396,22 @@ The pipeline is checked against things that do not come out of itself:
 |---|---|---|
 | $H(R)$ rebuilt from $(\varepsilon,P)$ vs a written `_hr.dat` | $H(R)$ is derived correctly (agrees to $10^{-15}$ eV inside the k-mesh box) | `analysis.hr_dat_check` |
 | $\max_k\|U^\dagger U-I\|$ | the rotation is a projector | `analysis.frontier_report` |
-| `nbnd >= norb`, $\sum_b\lvert P\rvert^2 > 0.95$ | the dump spans its own orbitals; otherwise every weight is an underestimate | `dump_summary` warning, `test_projectors_are_complete` |
+| `nbnd >= norb`, model-shell completeness $> 0.95$ | the dump spans the orbitals used by the model; otherwise every weight is an underestimate | `dump_summary` warning, `test_qe_dump_projectors_are_complete_for_model_shells` |
 | structure vs `.amn` atom order | `Neighbour.site` and `Orbital.atom` mean the same atom | `analysis.atom_order_check` |
-| end-to-end regression | electron count and levels have not moved | `tests/test_integration.py` |
+| end-to-end regression | electron count and levels have not moved | `tests/integration/frontalier/` |
 
 The regression cases read their settings out of the driver next to the data
 (`importlib` on `run_nloc.py`, without running `main`), so a test and the
-calculation it checks cannot drift apart. Current values:
+calculation it checks cannot drift apart. The integration suite covers
+KCuF3, NiO and LaTiO3; the FeO row is kept as an additional reference.
+Current values:
 
-| compound | electrons per spin in the model | formal value | $t_{2g}$ / $e_g$ levels (eV) |
+| compound | electrons per spin in the model | formal value | frontier levels (eV) |
 |---|---|---|---|
-| NiO | 7.8576 ± 0.02 | 8 (2 × Ni $d^8$, /2) | 13.542 / 14.374 ± 0.05, 0.06 |
-| FeO | 2.9948 ± 0.02 | 3 (Fe $d^6$, /2) | 14.008 / 15.064 |
-| KCuF3 | 4.4311 ± 0.02 | 4.5 (Cu $d^9$, /2) | 4.670 / 5.174 |
+| NiO | 7.8576 ± 0.02 | 8 (2 × Ni $d^8$, /2) | 13.542 ×3 / 14.374 ×2 |
+| FeO | 2.9948 ± 0.02 | 3 (Fe $d^6$, /2) | 14.008 ×3 / 15.064 ×2 |
+| KCuF3 | 4.4311 ± 0.02 | 4.5 (Cu $d^9$, /2) | 4.670 ×3 / 5.174 ×2 |
+| LaTiO3 | 1.9232 ± 0.02 | 2 (4 × Ti $d^1$, /2) | 15.878, 15.884, 15.899, 17.773, 17.811 |
 
 These come from the projwfc dumps in each material folder and therefore differ in
 the third decimal from the pd-square numbers of §10 — the construction is the
@@ -464,7 +467,7 @@ DOS curves and the COHP shares add up to the total exactly.
 | on-site energies off by ~0.5 eV | wrong sign / missing conjugation in `bloch_columns` | `k_to_R(transform=U)[m,m]` vs the fragment eigenvalues |
 | state spread over every cell in `spatial` | conjugated the wrong factor there | total weight per state $\ll 1$ |
 | `ValueError: linearly dependent` | radius too large; 5 "most d-like" states stop being antibonding | the printed overlap spectrum collapses at some $k$ |
-| every weight underestimates | `nbnd < norb` in the nscf | `dump_summary` warns; `test_projectors_are_complete` fails |
+| every weight underestimates | `nbnd < norb` in the nscf | `dump_summary` warns; `test_qe_dump_projectors_are_complete_for_model_shells` fails |
 | $H(R)$ check disagrees on the box boundary | writers differ on `ndegen` there; only the interior is comparable | `hr_dat_check` says how many vectors it compared |
 | levels moved by ~1 eV | band weights from $U^\dagger$ instead of $PU$ (`spectral.band_weights`) | `sum_b eps_b |amplitude|^2` does not reproduce the state energy |
 
@@ -510,10 +513,11 @@ terminal.
   the number of states inside the window starts to vary with k; that count line
   is the diagnostic, and a proper smooth-gauge disentanglement would be the
   honest next step.
-* **Data coverage.** `SrIrO3/` holds pseudopotentials only. The integration tests
-  skip silently when `FRONTALIER_DATA` does not point at the material folders, so
-  a clean `pytest` run is not evidence that the construction still reproduces the
-  reference numbers.
+* **Test data coverage.** `tests/unit/frontalier/` runs without calculation
+  data.  `tests/integration/frontalier/` covers KCuF3, NiO and LaTiO3 and
+  skips when `FRONTALIER_DATA` does not point at the material folders, so a
+  clean `pytest` run on a clone without the data is not evidence that the
+  construction still reproduces the reference numbers.
 * **This note.** `docs/frontier_states.tex` is the typographic source of the PDF
   (a slightly condensed version of this file); the markdown here is the readable
   twin. No `pandoc` on this machine, so the two are kept in step by hand —

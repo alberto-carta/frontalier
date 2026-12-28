@@ -50,7 +50,7 @@
 {\small\itshape Working note. The code is the reference:
 \code{src/frontalier/local\_model.py}, \code{analysis.py}, \code{operators.py}.
 Numbers quoted below come from \code{NiO/WANNIER\_NOTES.md} (pd-square
-Wannierisation) and \code{tests/test\_integration.py}.}
+Wannierisation) and \code{tests/integration/frontalier/}.}
 
 \section*{0\quad The short version}
 
@@ -459,23 +459,25 @@ check & what it proves & function \\
 \midrule
 $H(R)$ rebuilt from $(\varepsilon,P)$ vs a written \code{\_hr.dat} & $H(R)$ is derived correctly (agrees to $10^{-15}$~eV inside the k-mesh box) & \code{hr\_dat\_check} \\
 $\max_k\|U^\dagger U-I\|$ & the rotation is a projector & \code{frontier\_report} \\
-$n_b\ge n_{\mathrm{orb}}$, $\sum_b|P|^2>0.95$ & the dump spans its own orbitals; otherwise every weight is an underestimate & \code{dump\_summary}, test \\
+$n_b\ge n_{\mathrm{orb}}$, model-shell completeness $>0.95$ & the dump spans the orbitals used by the model; otherwise every weight is an underestimate & \code{dump\_summary}, test \\
 \bottomrule
 \end{tabularx}
 \end{center}
 
 The regression cases read their settings out of the driver next to the data
 (\code{importlib} on \code{run\_nloc.py}, without running \code{main}), so a test
-and the calculation it checks cannot drift apart:
+and the calculation it checks cannot drift apart. The integration suite covers
+KCuF$_3$, NiO and LaTiO$_3$; the FeO row is kept as an additional reference:
 
 \begin{center}
 \begin{tabularx}{\textwidth}{@{}l c c c@{}}
 \toprule
-compound & electrons per spin in the model & formal value & $t_{2g}$ / $e_g$ levels (eV) \\
+compound & electrons per spin in the model & formal value & frontier levels (eV) \\
 \midrule
-NiO & 7.8576 $\pm$ 0.02 & 8 (2 $\times$ Ni $d^8$, /2) & 13.542 / 14.374 $\pm$ 0.05, 0.06 \\
-FeO & 2.9948 $\pm$ 0.02 & 3 (Fe $d^6$, /2) & 14.008 / 15.064 \\
-KCuF$_3$ & 4.4311 $\pm$ 0.02 & 4.5 (Cu $d^9$, /2) & 4.670 / 5.174 \\
+NiO & 7.8576 $\pm$ 0.02 & 8 (2 $\times$ Ni $d^8$, /2) & 13.542 $\times3$ / 14.374 $\times2$ \\
+FeO & 2.9948 $\pm$ 0.02 & 3 (Fe $d^6$, /2) & 14.008 $\times3$ / 15.064 $\times2$ \\
+KCuF$_3$ & 4.4311 $\pm$ 0.02 & 4.5 (Cu $d^9$, /2) & 4.670 $\times3$ / 5.174 $\times2$ \\
+LaTiO$_3$ & 1.9232 $\pm$ 0.02 & 2 (4 $\times$ Ti $d^1$, /2) & 15.878, 15.884, 15.899, 17.773, 17.811 \\
 \bottomrule
 \end{tabularx}
 \end{center}
@@ -590,10 +592,11 @@ $p$ manifolds are separated by 0.28~eV and the kept/dropped margin is clean
 the margin collapses and the number of states inside the window starts to vary
 with $k$; that count line is the diagnostic, and a proper smooth-gauge
 disentanglement would be the honest next step.
-\item \textbf{Data coverage.} \code{SrIrO3/} holds pseudopotentials only. The
-integration tests skip silently when \code{FRONTALIER\_DATA} does not point at
-the material folders, so a clean \code{pytest} run is not evidence that the
-construction still reproduces the reference numbers.
+\item \textbf{Test data coverage.} \code{tests/unit/frontalier/} runs without
+calculation data. \code{tests/integration/frontalier/} covers KCuF$_3$, NiO and
+LaTiO$_3$ and skips when \code{FRONTALIER\_DATA} does not point at the material
+folders, so a clean \code{pytest} run on a clone without the data is not
+evidence that the construction still reproduces the reference numbers.
 \item \textbf{This note.} The two copies (\code{.md} and \code{.pdf}) are
 typeset separately and kept in step by hand; merging them on a single source is
 the obvious cleanup.

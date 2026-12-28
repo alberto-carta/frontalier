@@ -14,7 +14,8 @@ conda activate pymatgen_env
 pip install -e .                 # or: pip install -e ".[test]"
 ```
 
-Python >= 3.8, `numpy`, `pymatgen`, `matplotlib` (see `requirements.txt`).
+Python >= 3.8, `numpy`, `pandas`, `pymatgen`, `matplotlib` (see
+`requirements.txt`).
 
 ## Use
 
@@ -29,6 +30,22 @@ and `NiO/check_wannier.py` (two runs, compared).
 ## Test
 
 ```bash
+conda activate pymatgen_env
 pytest
 ```
 
+Tests are split into `tests/unit/frontalier/` (synthetic structures and
+projector dumps, no calculation data) and `tests/integration/frontalier/`
+(the regression suite).  Both mirror the `src/frontalier/` modules; test files
+and names identify the module and step under test.
+
+The integration suite covers KCuF3 (1 fragment), NiO (2 fragments), and LaTiO3
+(4 fragments).  It reads the settings from each material's `run_nloc.py` and
+checks fragment extraction, the fragment Hamiltonian and diagonalisation,
+re-embedding, per-k Löwdin, and the optional band filter.  Shared material
+fixtures live in `tests/integration/conftest.py`.
+
+The integration data lives outside the repository.  Point `FRONTALIER_DATA` at
+the folder containing `KCuF3/`, `NiO/`, and `LaTiO3/` (by default it is the
+project root); otherwise those tests are skipped.  `FRONTALIER_QUIET=1`
+silences timing output during the run.
