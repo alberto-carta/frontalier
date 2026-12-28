@@ -1,10 +1,15 @@
 """
-The figures.  One function per figure, each saving a PNG and returning the path.
+Drawing helpers, and nothing else.
 
-Energy is always plotted as E - E_F, so the Fermi level is the vertical line
-at zero and the two drivers produce directly comparable pictures.  The name of
-the run (`tag`) goes in the title, so the ortho and Wannier versions of the same
-quantity can be put side by side.
+The data lives in `frontalier.frames`; the figures live in the driver scripts.
+What is left here is the boilerplate nobody should have to retype: an axes
+stack on the energy axis, the E - E_F furniture, a loop that plots the columns
+of a frame, and the file saver.
+
+    figure, (top, bottom) = plots.panel(2, height=6.6)
+    plots.draw(top, data["dos"], background="total")
+    plots.decorate(top, "states / eV / cell", "total DOS", tag="ortho")
+    plots.save(figure, f"{PLOT_DIR}/ortho_dos.png")
 """
 
 import os
@@ -14,24 +19,11 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from . import spectral
-
 FONT = 9
 
 
 def _title(title, tag):
     return f"{title}   [{tag}]" if tag else title
-
-
-def _frame(ax, ylabel, title, tag, xlabel=True):
-    ax.axvline(0.0, color="0.25", lw=1.0, zorder=0)
-    ax.axhline(0.0, color="0.8", lw=0.8, zorder=0)
-    if xlabel:
-        ax.set_xlabel(r"$E - E_F$  (eV)", fontsize=FONT)
-    ax.set_ylabel(ylabel, fontsize=FONT)
-    ax.set_title(_title(title, tag), fontsize=10)
-    ax.grid(True, alpha=0.25, lw=0.6)
-    ax.tick_params(labelsize=8)
 
 
 def _save(figure, path):
@@ -42,126 +34,95 @@ def _save(figure, path):
     return path
 
 
-def _fermi_note(ax, height):
-    ax.annotate(r"$E_F$", xy=(0.0, height), xytext=(-5, 0),
-                textcoords="offset points", ha="right", va="center",
-                fontsize=8, color="0.25")
+# ---------------------------------------------------------------------------
+#  the helpers a driver actually uses
+# ---------------------------------------------------------------------------
+
+def panel(count=1, height=4.2, width=7.0, sharex=True, ratios=None):
+    """A figure and its axes, stacked vertically and sharing energy."""
+    figure, axes = plt.subplots(
+        count, 1, figsize=(width, height), sharex=sharex, squeeze=False,
+        gridspec_kw={"height_ratios": ratios} if ratios else None)
+    return figure, [row[0] for row in axes]
 
 
-def dos_pdos(dump, grid, mu, sigma, path, groups=(), title="DOS", tag=""):
-    """Total DOS with one curve per orbital group.
+def decorate(ax, ylabel=None, title=None, tag="", xlabel=False, limits=None,
+             fermi=True, line=True):
+    """The E - E_F furniture of a panel: lines, grid, labels.
 
-    groups: [(label, indices, colour), ...]
+    `line` draws the vertical mark at E_F and its label.  On a COHP panel the
+    axis is already E - E_F, so the mark at zero adds nothing to the ticks and
+    is left out.
     """
-    figure, ax = plt.subplots(figsize=(7.0, 4.2))
+    if line:
+        ax.axvline(0.0, color="0.25", lw=1.0, zorder=0)
+    ax.axhline(0.0, color="0.8", lw=0.8, zorder=0)
+    if xlabel:
+        ax.set_xlabel(r"$E - E_F$  (eV)", fontsize=FONT)
+    if ylabel:
+        ax.set_ylabel(ylabel, fontsize=FONT)
+    if title:
+        ax.set_title(_title(title, tag), fontsize=10)
+    ax.grid(True, alpha=0.25, lw=0.6)
+    ax.tick_params(labelsize=8)
+    if fermi and line:
+        ax.annotate(r"$E_F$", xy=(0.0, 0.97), xycoords=("data", "axes fraction"),
+                    xytext=(-5, 0), textcoords="offset points", ha="right",
+                    va="top", fontsize=8, color="0.25")
+    if limits is not None:
+        ax.set_xlim(*limits)
+    return ax
 
-    total = spectral.dos(dump, grid, sigma)
-    ax.fill_between(grid - mu, total, color="0.88", lw=0, zorder=1,
-                    label="total")
-    ax.plot(grid - mu, total, color="0.45", lw=0.8, zorder=2)
 
-    for label, indices, colour in groups:
-        curve = spectral.projected_dos(dump, grid, sigma, indices)
-        ax.plot(grid - mu, curve, color=colour, lw=1.5, zorder=3, label=label)
+def draw(ax, data, columns=None, labels=None, colors=None, widths=None,
+         fill=(), background=None, sticks=None, normalize=None,
+         nonnegative=True):
+    """Draw columns of a frame from `frontalier.frames` against its energy.
 
-    _frame(ax, "states / eV / cell", title, tag)
-    ax.legend(fontsize=8, frameon=False, loc="upper right")
-    ax.set_xlim(grid[0] - mu, grid[-1] - mu)
-    ax.set_ylim(bottom=0.0)
-    _fermi_note(ax, 0.94 * total.max())
-    return _save(figure, path)
-
-
-def _draw(ax, grid, mu, curves, background=None, sticks=None):
-    """The curves of one panel, over an optional reference spectrum.
-
-    sticks: [(energies, colour), ...] -- vertical marks for the levels of the
-            states the curves describe, so a curve can be read against the
-            level it comes from.  They take the colour of their curve and are
-            left out of the legend.
+    data        a frame with an "energy" column
+    columns     the columns to draw (default: every column but energy/band)
+    background  column drawn as a grey area behind the curves
+    fill        columns drawn as a filled curve
+    sticks      [(energies, colour), ...] vertical marks, e.g. the levels
+    normalize   divide every curve by this number (e.g. len(origins))
     """
+    energy = data["energy"].to_numpy()
+    # "energy" is the axis, not a curve: drop it even when a driver lists it
+    columns = [name for name in (data.columns if columns is None else columns)
+               if name not in ("energy", "band")]
+    labels = list(columns if labels is None else labels)
+    colors = list(colors or [f"C{index}" for index in range(len(columns))])
+    widths = list(widths or [1.5] * len(columns))
+
+    peak = 0.0
     if background is not None:
-        label, curve = background
-        ax.fill_between(grid - mu, curve, color="0.88", lw=0, zorder=1,
-                        label=label)
-        ax.plot(grid - mu, curve, color="0.45", lw=0.8, zorder=2)
+        curve = data[background].to_numpy()
+        curve = curve / normalize if normalize else curve
+        peak = float(np.max(curve))
+        ax.fill_between(energy, curve, color="0.88", lw=0, zorder=1,
+                        label=background)
+        ax.plot(energy, curve, color="0.45", lw=0.8, zorder=2)
 
-    for label, spectrum, colour, filled in curves:
-        if filled:
-            ax.fill_between(grid - mu, spectrum, color=colour, alpha=0.25,
-                            lw=0, zorder=3)
-        ax.plot(grid - mu, spectrum, color=colour, lw=1.5, zorder=4,
-                label=label)
+    for column, label, colour, width in zip(columns, labels, colors, widths):
+        curve = data[column].to_numpy()
+        curve = curve / normalize if normalize else curve
+        peak = max(peak, float(np.max(curve)))
+        if column in fill:
+            ax.fill_between(energy, curve, color=colour, alpha=0.25, lw=0,
+                            zorder=3)
+        ax.plot(energy, curve, color=colour, lw=width, zorder=4, label=label)
 
-    heights = [np.max(curve) for _, curve, _, _ in curves]
-    if background is not None:
-        heights.append(np.max(background[1]))
-    for energies, colour in sticks or ():
-        ax.vlines(np.asarray(energies) - mu, 0.0, 0.07 * max(heights),
-                  color=colour, lw=1.6, zorder=5)
-
+    for values, colour in sticks or ():
+        ax.vlines(np.asarray(values), 0.0, 0.07 * peak, color=colour, lw=1.6,
+                  zorder=5)
     ax.legend(fontsize=8, frameon=False, loc="upper left")
-    ax.set_xlim(grid[0] - mu, grid[-1] - mu)
-    ax.set_ylim(bottom=0.0)
-    _fermi_note(ax, 0.94 * max(heights))
+    ax.set_xlim(energy[0], energy[-1])
+    if nonnegative:
+        ax.set_ylim(bottom=0.0)
+    return ax
+    return ax
 
 
-def spectra(grid, mu, curves, path, title, tag="",
-            ylabel="states / eV / cell", background=None, sticks=None):
-    """Spectra against E - E_F, over an optional reference curve.
-
-    curves:     [(label, spectrum, colour, filled), ...]
-    background: (label, spectrum), drawn as a grey area behind everything --
-                normally the total DOS, so the reader can see how much of it
-                the curves account for.
-    sticks:     (energies, colour, label), see `_draw`
-    """
-    figure, ax = plt.subplots(figsize=(7.0, 4.2))
-    _draw(ax, grid, mu, curves, background, sticks)
-    _frame(ax, ylabel, title, tag)
-    return _save(figure, path)
-
-
-def spectra_stack(grid, mu, panels, path, title, tag="", height=6.4):
-    """Two or more panels sharing the energy axis.
-
-    panels: [{"ylabel": ..., "curves": [...], "background": ...,
-              "sticks": ...}, ...] top to bottom, with the last three optional.
-    Used to put a decomposition (B / AB) directly above or below the quantity
-    it explains (the Ni 3d / O 2p projections).
-    """
-    figure, axes = plt.subplots(len(panels), 1, figsize=(7.0, height),
-                                sharex=True)
-    for index, (ax, panel) in enumerate(zip(axes, panels)):
-        last = index == len(panels) - 1
-        _draw(ax, grid, mu, panel["curves"], panel.get("background"),
-              panel.get("sticks"))
-        _frame(ax, panel["ylabel"], title if index == 0 else "",
-               tag if index == 0 else "", xlabel=last)
-    return _save(figure, path)
-
-
-def cohp_panel(grid, mu, curves, path, title, tag="",
-               ylabel="-COHP  (eV,  bonding > 0)"):
-    """-COHP above, its running integral -ICOHP below, sharing the energy axis.
-
-    curves: [(label, cohp_spectrum, colour, linewidth), ...]
-    """
-    figure, (top, bottom) = plt.subplots(
-        2, 1, figsize=(7.0, 5.8), sharex=True,
-        gridspec_kw={"height_ratios": [2.2, 1.0]})
-
-    for label, curve, colour, width in curves:
-        top.plot(grid - mu, -curve, color=colour, lw=width, label=label)
-        top.fill_between(grid - mu, -curve, 0.0, color=colour, alpha=0.12,
-                         lw=0)
-        bottom.plot(grid - mu, -spectral.running_integral(grid, curve),
-                    color=colour, lw=width)
-
-    top.legend(fontsize=8, frameon=False, loc="upper right")
-    _frame(top, ylabel, title, tag, xlabel=False)
-    _frame(bottom, "-ICOHP  (eV)", "", "", xlabel=True)
-    bottom.set_title("")
-    bottom.set_xlim(grid[0] - mu, grid[-1] - mu)
-    top.set_xlim(grid[0] - mu, grid[-1] - mu)
+def save(figure, path):
+    """Save a figure built by a driver and return the path."""
     return _save(figure, path)

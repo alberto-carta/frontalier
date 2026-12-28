@@ -2,18 +2,24 @@
 The analysis steps shared by the driver scripts.
 
 Everything here either builds a model (via `local_model`), prints one (via
-`report`) or draws one (via `plots`); the numerics live in `operators`,
-`local_model` and `spectral`.  A driver script only chooses files, a Fermi
-level and an orbital selection, then calls the functions below in order.
+`report`) or turns one into a frame (via `frames`); the numerics live in
+`operators`, `local_model` and `spectral`, and the figures live in the driver
+scripts.  A driver only chooses files, a Fermi level and an orbital selection,
+
+    data = analysis.spectra(dump, cell, origins, radius, selection, count,
+                            mu, kT, sigma=0.08, models=models,
+                            frontier=frontier)
+
+and then draws whatever it wants out of `data`.
 """
 
 import re
-from dataclasses import dataclass
-from typing import List
+from dataclasses import dataclass, field
+from typing import List, Tuple
 
 import numpy as np
 
-from . import (fragments, local_model, orbitals, operators, plots, qe_dump,
+from . import (frames, fragments, local_model, orbitals, operators, qe_dump,
                report, spectral, timing, wannier)
 
 
@@ -231,13 +237,17 @@ def fragment_report(model, show_hamiltonian=True):
 # --------------------------------------------------------------------------
 #  the frontier model
 # --------------------------------------------------------------------------
-def frontier_report(model):
-    """Overlap, Loewdin rotation and the resulting Hloc / n_occ per origin."""
+def frontier_report(model, title="after the Loewdin rotation"):
+    """Overlap, Loewdin rotation and the resulting Hloc / n_occ per origin.
+
+    `title` names the rotation in the header, so the same report can be printed
+    for the plain model and for the one restricted to an energy window.
+    """
     size = model.size
     values = np.linalg.eigvalsh(0.5 * (model.overlap + model.overlap.conj().T))
     print(f"\n{'=' * 72}")
     print(f"frontier model   {len(model.origins)} origins x {model.count} states"
-          f"   Loewdin orthonormalisation")
+          f"   {title}")
     print(f"  sub-diagonalising {model.selection}")
     for origin in model.origins:
         levels = model.levels[model.origins.index(origin) * model.count:
@@ -295,6 +305,9 @@ class Shells:
     d_rows: List[int]
     p_rows: List[int]
     s_rows: List[int]
+    # (label, rows) of further species drawn in the DOS panel only -- the MOF
+    # case: the fragment is Fe + N, the figure should also show C 2p
+    extra: List[Tuple[str, List[int]]] = field(default_factory=list)
 
 
 def _species_of(name: str) -> str:
@@ -312,8 +325,11 @@ def _spec_label(selection, species, letter, fallback):
     return fallback
 
 
-def _shells(dump, origins, selection) -> Shells:
+def _shells(dump, origins, selection, extra_pdos=()) -> Shells:
     """Build the `Shells` of a dump out of its fragment origins.
+
+    `extra_pdos` are further shell specs ("C 2p") that get a PDOS column of
+    their own; they take no part in the fragment, the window or the COHP.
 
     The ligand is the species the driver's selection calls a p shell on
     ("O 2p"), not "every species that is not the metal": La and Lu carry their
@@ -348,6 +364,8 @@ def _shells(dump, origins, selection) -> Shells:
               if orbital.l == 1 and _species_of(orbital.species) == ligand]
     s_rows = [orbital.index for orbital in dump.orbitals
               if orbital.l == 0 and _species_of(orbital.species) == ligand]
+    extra = [(spec, orbitals.select(dump.orbitals, [spec]))
+             for spec in extra_pdos]
 
     metal = metals[0]
     return Shells(
@@ -355,10 +373,10 @@ def _shells(dump, origins, selection) -> Shells:
         d_label=_spec_label(selection, metal, "d", f"{metal} d"),
         p_label=_spec_label(selection, ligand, "p", f"{ligand} p"),
         s_label=_spec_label(selection, ligand, "s", f"{ligand} s"),
-        d_rows=d_rows, p_rows=p_rows, s_rows=s_rows)
+        d_rows=d_rows, p_rows=p_rows, s_rows=s_rows, extra=extra)
 
 
-def _dressed_columns(dump, model, count):
+def _dressed_columns(dump, model, count, grouping="hybridisation"):
     """The fragment states, orthonormalised once and split in groups.
 
     The rotation is done on the whole set, not group by group, so the groups
@@ -370,7 +388,25 @@ def _dressed_columns(dump, model, count):
                                         range(model.size), dump.kfrac,
                                         dump.norb))
     return [columns[:, :, list(group)]
-            for group in local_model.character_groups(model, count)]
+            for group in local_model.group_indices(model, count, grouping)]
+
+
+def _group_tags(grouping):
+    """Short names of the dressed blocks, AB first."""
+    return ["AB", "rest"] if grouping == "frontier" else ["AB", "B", "ligand"]
+
+
+def _group_names(grouping, blocks):
+    """Legend names of the dressed blocks, AB first.
+
+    `blocks` is the grouping of one model (a list of index lists); the counts
+    in the names are read off it, so a driver never has to repeat them.
+    """
+    count, rest = len(blocks[0]), len(blocks[1])
+    if grouping == "frontier":
+        return [f"AB (top {count})", f"rest ({rest} states)"]
+    return [f"AB ({count} most d-like)", f"B (the next {count})",
+            "remaining ligand"]
 
 
 def _character_shares(dump, groups):
@@ -435,33 +471,31 @@ def _atom_weights(model, indices):
     return weights
 
 
-def _comparison_report(dump, grid, mu, sigma, columns, models, groups,
-                       shells, out_dir, tag):
-    """The metal d and ligand p above, the sub-diagonalised levels below.
+def _comparison_report(dump, grid, mu, sigma, columns, models, blocks,
+                       shells, grouping="hybridisation"):
+    """Frame of the sub-diagonalised levels, and the table of where they sit.
 
-    The two panels must not be mistaken for a partition of one another.  The
-    density of states of a whole block of orthonormal states is basis
-    independent -- sum_s |<s|b>|^2 is the projector on the subspace the block
-    spans -- so the AB block, which spans the Ni 3d space, *is* the Ni 3d PDOS
-    and cannot be moved in energy by any rotation inside the block.  What a
-    sub-diagonalisation does resolve is the level structure inside the block,
-    so the lower panel shows one curve per level.
+    A sub-diagonalisation does not move a block: the DOS of a whole block of
+    orthonormal states is the projector on the subspace it spans, so the AB
+    block *is* the metal d PDOS.  What it resolves is the level structure
+    inside the block, which is what the curves here show, one per level.
+
+    Only the AB block and its partner are drawn.  The partner is resolved into
+    its multiplet only in the d-character split, where it is the bonding block;
+    in the "frontier" split it is the whole remainder and stays one curve.
     """
-    curves = [
-        (f"{shells.d_label} ({len(shells.d_rows)})",
-         spectral.projected_dos(dump, grid, sigma, shells.d_rows), "C0", False),
-        (f"{shells.p_label} ({len(shells.p_rows)})",
-         spectral.projected_dos(dump, grid, sigma, shells.p_rows), "C3", False)]
-    total = ("total DOS", spectral.dos(dump, grid, sigma))
 
+    tags = _group_tags(grouping)
     palette = ["C1", "C4", "C2", "C5", "C0", "C3"]
     hybrids, sticks, report = [], [], []
-    for name, position in (("AB", 0), ("B", 1)):
-        levels = models[0].eigenvalues[groups[0][position]]
-        for number, members in enumerate(_multiplets(levels)):
+    for position, resolve in ((0, True), (1, grouping == "hybridisation")):
+        name = tags[position]
+        levels = models[0].eigenvalues[blocks[0][position]]
+        parts = _multiplets(levels) if resolve else [list(range(len(levels)))]
+        for number, members in enumerate(parts):
             colour = palette[(2 * position + number) % len(palette)]
             curve = np.zeros_like(grid)
-            for blocks_per_origin, index in zip(columns, groups):
+            for blocks_per_origin, index in zip(columns, blocks):
                 curve += spectral.group_dos(
                     dump, grid, sigma, blocks_per_origin[position], members)
             label = (f"{name} {levels[members].mean():6.2f} eV"
@@ -469,25 +503,15 @@ def _comparison_report(dump, grid, mu, sigma, columns, models, groups,
             hybrids.append((label, curve, colour, True))
             sticks.append((levels[members], colour))
             share = float(np.mean([
-                spectral.character_split(dump, blocks[position], members,
+                spectral.character_split(dump, per_origin[position], members,
                                          shells.d_rows)
-                for blocks in columns]))
-            absolute = [groups[0][position][i] for i in members]
+                for per_origin in columns]))
+            absolute = [blocks[0][position][i] for i in members]
             atoms = _atom_weights(models[0], absolute)
             for key in atoms:
                 atoms[key] /= len(members)
             report.append((label, grid[np.argmax(curve)] - mu,
                            spectral.integrate(grid, curve, mu), share, atoms))
-
-    path = plots.spectra_stack(
-        grid, mu,
-        [{"ylabel": "states / eV / cell", "curves": curves,
-          "background": total},
-         {"ylabel": "states / eV / cell", "curves": hybrids,
-          "background": total, "sticks": sticks}],
-        f"{out_dir}/{tag}_dos_compare.png",
-        f"{shells.d_label} / {shells.p_label} (top) and the "
-        "sub-diagonalised levels (bottom)", tag=tag)
 
     print("  sub-diagonalised levels  |  weight per atom  |  bands it sits in")
     for label, peak, weight, share, atoms in report:
@@ -497,36 +521,37 @@ def _comparison_report(dump, grid, mu, sigma, columns, models, groups,
               f"   {per_atom}"
               f"   ->  {100 * share:4.1f} % {shells.d_label} bands,"
               f" {100 * (1 - share):4.1f} % {shells.p_label}")
-    return path
+    return frames.from_curves(
+        grid, mu, {label: curve for label, curve, _, _ in hybrids},
+        total=spectral.dos(dump, grid, sigma))
 
 
-def _dos_report(dump, grid, mu, sigma, shells, out_dir, tag):
-    """Total DOS with the metal d and ligand p projections."""
-    groups = [(f"{shells.d_label} ({len(shells.d_rows)})", shells.d_rows, "C0"),
-              (f"{shells.p_label} ({len(shells.p_rows)})", shells.p_rows, "C3")]
+def _dos_report(dump, grid, mu, sigma, shells):
+    """Frame of the total DOS with the metal d and ligand p projections."""
+    groups = [(shells.d_label, shells.d_rows),
+              (shells.p_label, shells.p_rows)]
     if shells.s_rows:
-        groups.append((f"{shells.s_label} ({len(shells.s_rows)})",
-                       shells.s_rows, "C2"))
-    path = plots.dos_pdos(dump, grid, mu, sigma,
-                          f"{out_dir}/{tag}_dos_pdos.png", groups,
-                          title="total and projected DOS", tag=tag)
+        groups.append((shells.s_label, shells.s_rows))
+    groups += list(shells.extra)
 
     total = spectral.dos(dump, grid, sigma)
-    values = [spectral.at_energy(grid, total, mu)]
-    for rows in (shells.d_rows, shells.p_rows):
-        values.append(spectral.at_energy(
-            grid, spectral.projected_dos(dump, grid, sigma, rows), mu))
-    print(f"  DOS at E_F   total {values[0]:6.3f}"
-          f"   {shells.d_label} {values[1]:6.3f}"
-          f"   {shells.p_label} {values[2]:6.3f}"
-          f"   (states / eV / cell)")
-    return path
+    projected = {name: spectral.projected_dos(dump, grid, sigma, rows)
+                 for name, rows in groups}
+    print(f"  DOS at E_F   total {spectral.at_energy(grid, total, mu):6.3f}"
+          + "".join(f"   {name} {spectral.at_energy(grid, curve, mu):6.3f}"
+                    for name, curve in projected.items())
+          + "   (states / eV / cell)")
+
+    return frames.from_curves(
+        grid, mu,
+        {f"{name} ({len(rows)})": curve
+         for (name, rows), curve in zip(groups, projected.values())},
+        total=total)
 
 
 def _cohp_report(dump, cell, grid, mu, sigma, columns, origins, shells,
-                 out_dir, tag):
-    """Metal d - ligand p COHP: the total, and the share of each dressed group."""
-    labels = ["AB (5 most d-like)", "B (the next 5)", "remaining ligand"]
+                 labels):
+    """Frame of the metal d - ligand p COHP, total and per dressed group."""
     partial = [np.zeros_like(grid) for _ in labels]
     for position, origin in enumerate(origins):
         atom = fragments.resolve_atoms(cell, [origin])[0] + 1
@@ -542,129 +567,206 @@ def _cohp_report(dump, cell, grid, mu, sigma, columns, origins, shells,
     def icohp(curve):
         return -spectral.integrate(grid, curve, mu)
 
-    def label(text, curve):
-        return f"{text}   (-ICOHP {icohp(curve):.2f} eV)"
+    print(f"  -ICOHP up to E_F   total {icohp(total):7.3f} eV   of which"
+          + "".join(f"   {name} {icohp(curve):6.3f}"
+                    for name, curve in zip(labels, partial))
+          + "   (the shares add up to the total)")
 
-    colours = ["C0", "C3", "C2"]
-    curves = [(label(f"total {shells.d_label} - {shells.p_label}", total),
-               total, "0.15", 1.8)]
-    for name, colour, curve in zip(labels, colours, partial):
-        curves.append((label(f"share of {name}", curve), curve, colour, 1.2))
-    path = plots.cohp_panel(grid, mu, curves, f"{out_dir}/{tag}_cohp.png",
-                            f"COHP between {shells.d_label} and {shells.p_label}",
-                            tag=tag)
-
-    print(f"  -ICOHP up to E_F   total {icohp(total):7.3f} eV"
-          f"   of which"
-          f" antibonding {icohp(partial[0]):6.3f}"
-          f"   bonding {icohp(partial[1]):6.3f}"
-          f"   ligand {icohp(partial[2]):6.3f}"
-          f"   (the three shares add up to the total)")
-    return path
+    curves = {f"total {shells.d_label} - {shells.p_label}": -total}
+    for name, curve in zip(labels, partial):
+        curves[f"share of {name}"] = -curve
+    frame = frames.from_curves(grid, mu, curves)
+    for name, curve in curves.items():
+        frame[f"{name} | icohp"] = spectral.running_integral(grid, curve)
+    return frame
 
 
-def spectral_report(dump, cell, origins, radius, selection, count, mu, kT,
-                    out_dir="./plots", sigma=0.08, tag="ni",
-                    below=8.0, above=4.0, models=None, frontier=None):
-    """DOS/PDOS, dressed-state DOS and COHP; saves the figures to `out_dir`.
+def _spectrum_window(dump, mu, below, above, rows=(), margin=0.6,
+                     threshold=0.25):
+    """`below`/`above` around mu, widened to hold every projected state.
+
+    A fixed window can cut a figure through a manifold that happens to sit
+    outside it.  The bands that carry weight in `rows` are the states the
+    spectra are about, so the axis is stretched until all of them are inside,
+    plus `margin` of flat axis at each end.
+
+    `threshold` is the character a state must carry somewhere to count: a few
+    percent of d weight is a hybridisation tail, not a state of the manifold,
+    and chasing those would stretch the axis by tens of eV.
+    """
+    weight = (np.abs(dump.proj[:, :, list(rows)]) ** 2).sum(axis=2)
+    mask = weight > threshold
+    if mask.any():
+        energies = dump.energies[mask]
+        below = max(below, float(mu - energies.min()) + margin)
+        above = max(above, float(energies.max() - mu) + margin)
+    return below, above
+
+
+def _frontier_frame(grid, mu, curves, total, count):
+    """AB1..ABn over the total DOS, plus their sum.
+
+    `total` is the DOS of the whole cell, so the figure shows how much of it
+    the frontier states account for and what is left outside them.
+    """
+    frame = frames.from_curves(
+        grid, mu,
+        {f"AB{number + 1}": curves[number] for number in range(count)},
+        total=total)
+    frame[f"sum of the {count}"] = curves.sum(axis=0)
+    return frame
+
+
+def spectra(dump, cell, origins, radius, selection, count, mu, kT,
+            sigma=0.08, below=8.0, above=4.0, models=None, frontier=None,
+            window=None, grouping="hybridisation", extra_pdos=()):
+    """The numbers behind the figures, as DataFrames.  Nothing is drawn.
+
+    Returns a dict of frames, each with an "energy" column in eV relative to
+    `mu`:
+
+        dos       total DOS and the metal d / ligand p (and s) projections
+        dressed   AB, B and the remaining ligand after sub-diagonalisation
+        levels    the same blocks split into their degenerate levels
+        frontier  the Loewdin model, AB1..ABn summed over the centres
+        frontier_window  the same, restricted to `window` (if given)
+        model_window     the Frontier that produced `frontier_window`, so the
+                         driver can report its Hloc / n_occ as it is
+        cohp      metal d - ligand p -COHP and -ICOHP, total and per group
+
+    `window` is a pair of *absolute* energies (eV, as in the .eig file, no
+    Fermi level subtracted): after the first Loewdin the frontier states keep
+    only the part the bands inside the window can carry, and the Loewdin is
+    redone.
+
+    `extra_pdos` are further shell specs ("C 2p") that get a PDOS column in
+    the `dos` frame only: the fragment is the metal and its coordination
+    shell, but the figure may want the rest of the cell's anions too.
+
+    `grouping` picks the partition of the fragment states behind `dressed`,
+    `levels` and the COHP shares:
+
+        "hybridisation"  AB (the `count` most d-like), B (the next `count`) and
+                         the remaining ligand states -- the d-character split,
+                         right when the antibonding combination is the more
+                         d-like one, as in the 3d oxides;
+        "frontier"       AB (the `count` highest states, the same ones the
+                         frontier model keeps) and everything else -- right
+                         when the two combinations are almost equally mixed,
+                         as in SrIrO3, where the top of the manifold is only
+                         47 % Ir 5d and a d-character sort would call it "B".
+
+    It also prints the summary (DOS at E_F, the level structure, the occupation
+    of every frontier state, the -ICOHP).  The figures are the driver's
+    business: see `frontalier.plots` for the boilerplate helpers.
 
     Built only from `dump.energies` and `dump.proj` (through `spectral`), so it
-    works the same for a pw dump and for a Wannier run.
-
-    `models` (one fragment per origin) and `frontier` are reused when the
-    driver has already built them, so the same octahedra are not diagonalised
-    three times in one run.
+    works the same for a pw dump and for a Wannier run.  `models` (one fragment
+    per origin) and `frontier` are reused when the driver already has them.
     """
     with timing.stage(f"spectra: DOS, dressed states and COHP   "
-                      f"(sigma = {sigma:.3f} eV, -> {out_dir}/)"):
-        return _spectral_report(dump, cell, origins, radius, selection, count,
-                                mu, kT, out_dir, sigma, tag, below, above,
-                                models, frontier)
+                      f"(sigma = {sigma:.3f} eV)"):
+        shells = _shells(dump, origins, selection, extra_pdos)
+        below, above = _spectrum_window(dump, mu, below, above,
+                                        rows=shells.d_rows + shells.p_rows)
+        grid = spectral.energy_grid(mu, below=below, above=above, step=0.02)
+        print(f"  window   E - E_F from {-below:.2f} to {above:+.2f} eV"
+              f"   (every {shells.d_label} / {shells.p_label} state inside)")
+        data = {"dos": _dos_report(dump, grid, mu, sigma, shells)}
 
+        # ---- after sub-diagonalisation ---------------------------------
+        if models is None:
+            with timing.timed("spectral: fragment models"):
+                models = [local_model.fragment(cell, dump, origin, radius,
+                                               selection)
+                          for origin in origins]
+        blocks = [local_model.group_indices(model, count, grouping)
+                  for model in models]
+        tags = _group_tags(grouping)
+        names = _group_names(grouping, blocks[0])
 
-def _spectral_report(dump, cell, origins, radius, selection, count, mu, kT,
-                     out_dir, sigma, tag, below, above, models=None,
-                     frontier=None):
-    grid = spectral.energy_grid(mu, below=below, above=above, step=0.02)
-    shells = _shells(dump, origins, selection)
-    paths = [_dos_report(dump, grid, mu, sigma, shells, out_dir, tag)]
+        with timing.timed("spectral: dressed columns (Loewdin per k)"):
+            columns = [_dressed_columns(dump, model, count, grouping)
+                       for model in models]
+        with timing.timed("spectral: dressed DOS"):
+            curves = _dressed_dos(dump, grid, sigma, columns, origins)
+            per_origin = [curve / len(origins) for curve in curves]
+        data["dressed"] = frames.from_curves(
+            grid, mu, {name: per_origin[i]
+                       for i, name in enumerate(names)})
 
-    # ---- after sub-diagonalisation ---------------------------------
-    if models is None:
-        with timing.timed("spectral: fragment models"):
-            models = [local_model.fragment(cell, dump, origin, radius,
-                                           selection)
-                      for origin in origins]
-    with timing.timed("spectral: dressed columns (Loewdin per k)"):
-        columns = [_dressed_columns(dump, model, count) for model in models]
-    with timing.timed("spectral: dressed DOS"):
-        curves = _dressed_dos(dump, grid, sigma, columns, origins)   # per cell
-        per_origin = [curve / len(origins) for curve in curves]
+        levels = [np.concatenate([model.eigenvalues[index[position]]
+                                  for model, index in zip(models, blocks)])
+                  for position in range(len(names))]
+        where = ",  ".join(
+            f"{tag} {levels[position].min():6.2f} to"
+            f" {levels[position].max():6.2f} eV"
+            for position, tag in enumerate(tags))
+        print(f"  sub-diagonalised levels:  {where}")
+        # only `count` ligand combinations can mix with the `count` d
+        # orbitals, the rest are exactly non-bonding: that is what fixes the
+        # size of the blocks
+        character = local_model.d_character(models[0])
+        print("  d weight carried by  "
+              + " + ".join(f"{tag} {character[blocks[0][i]].sum():5.3f}"
+                           for i, tag in enumerate(tags))
+              + f" = {character.sum():5.3f} of {count} d orbitals")
+        print("  states below E_F per origin"
+              + "".join(f"   {tag} "
+                        f"{spectral.integrate(grid, per_origin[i], mu):5.2f}"
+                        for i, tag in enumerate(tags)))
 
-    paths.append(plots.spectra(
-        grid, mu,
-        [("AB: 5 most d-like", per_origin[0], "C3", False),
-         ("B: the next 5", per_origin[1], "C0", False),
-         ("remaining ligand", per_origin[2], "0.55", False)],
-        f"{out_dir}/{tag}_dos_fragment.png",
-        "dressed states after sub-diagonalisation",
-        ylabel="states / eV / fragment", tag=tag))
+        data["levels"] = timing.timed_call(
+            f"spectral: {tags[0]}/{tags[1]} comparison panel",
+            _comparison_report, dump, grid, mu, sigma, columns, models,
+            blocks, shells, grouping)
 
-    groups = [local_model.character_groups(model, count) for model in models]
-    levels = [np.concatenate([model.eigenvalues[index[position]]
-                              for model, index in zip(models, groups)])
-              for position in (0, 1)]
-    where = ",  ".join(
-        f"{name} {levels[position].min():6.2f} to {levels[position].max():6.2f} eV"
-        for position, name in ((0, "AB"), (1, "B")))
-    print(f"  sub-diagonalised levels:  {where}"
-          f",  ligand {models[0].eigenvalues[groups[0][2]].min():6.2f} to"
-          f" {models[0].eigenvalues[groups[0][2]].max():6.2f} eV")
-    # only `count` ligand combinations can mix with the `count` d orbitals, the
-    # rest are exactly non-bonding: that is what fixes the size of the blocks
-    character = local_model.d_character(models[0])
-    print(f"  d weight carried by  AB {character[groups[0][0]].sum():5.3f}"
-          f" + B {character[groups[0][1]].sum():5.3f}"
-          f" = {character[groups[0][0] + groups[0][1]].sum():5.3f}"
-          f" of {count} d orbitals;"
-          f" the other {models[0].size - 2 * count} states carry"
-          f" {character[groups[0][2]].sum():5.3f}")
-    print("  states below E_F per origin"
-          f"   AB {spectral.integrate(grid, per_origin[0], mu):5.2f}"
-          f"   B {spectral.integrate(grid, per_origin[1], mu):5.2f}"
-          f"   ligand {spectral.integrate(grid, per_origin[2], mu):5.2f}")
+        # ---- after Loewdin ---------------------------------------------
+        if frontier is None:
+            frontier = local_model.frontier(cell, dump, origins, radius,
+                                            selection, count, mu, kT,
+                                            models=models)
+        with timing.timed("spectral: frontier DOS"):
+            states = spectral.state_dos(dump, grid, sigma, frontier.columns)
+        # the states of one origin are contiguous and ordered lowest first,
+        # so AB<n> is the n-th state of every centre
+        per_state = states.reshape(len(origins), count, len(grid))
+        curves = per_state.sum(axis=0)          # one curve per AB index
+        total = spectral.dos(dump, grid, sigma)   # the whole cell, not the sum
+        data["frontier"] = _frontier_frame(grid, mu, curves, total, count)
 
-    paths.append(timing.timed_call(
-        "spectral: AB/B comparison panel",
-        _comparison_report, dump, grid, mu, sigma, columns, models,
-        groups, shells, out_dir, tag))
+        per_centre = [spectral.integrate(grid, curve, mu) / len(origins)
+                      for curve in curves]
+        print("  frontier after Loewdin, states below E_F per centre"
+              + "".join(f"   AB{number + 1} {value:5.3f}"
+                        for number, value in enumerate(per_centre))
+              + f"   total {sum(per_centre):5.3f}")
+        if len(per_state) > 1:
+            spread = np.abs(per_state[0] - per_state[1]).max()
+            print(f"  the two centres agree to {spread:.4f} states / eV")
 
-    # ---- after Loewdin ---------------------------------------------
-    if frontier is None:
-        frontier = local_model.frontier(cell, dump, origins, radius, selection,
-                                        count, mu, kT, models=models)
-    model = frontier
-    spectra = [spectral.group_dos(dump, grid, sigma, model.columns,
-                                  range(position * count, (position + 1) * count))
-               for position in range(len(origins))]
-    frontier = sum(spectra)
-    paths.append(plots.spectra(
-        grid, mu,
-        [(f"frontier states after Loewdin ({len(spectra) * count})",
-          frontier, "C0", True)],
-        f"{out_dir}/{tag}_dos_lowdin.png",
-        "frontier states after Loewdin, over the total DOS", tag=tag,
-        background=("total DOS", spectral.dos(dump, grid, sigma))))
-    print(f"  frontier DOS   sum over the origins"
-          f" {spectral.integrate(grid, frontier, mu):5.2f} states below E_F")
-    if len(spectra) > 1:
-        spread = np.abs(spectra[0] - spectra[1]).max()
-        print(f"  the two origins agree to {spread:.4f} states / eV")
+        # ---- the same model, restricted to an energy window -------------
+        if window is not None:
+            windowed = local_model.window_frontier(frontier, dump, window[0],
+                                                   window[1], mu, kT)
+            # handed back so the driver can report its Hloc / n_occ without
+            # building the same model a second time
+            data["model_window"] = windowed
+            with timing.timed("spectral: windowed frontier DOS"):
+                inside = spectral.state_dos(dump, grid, sigma,
+                                            windowed.columns)
+            curves_w = inside.reshape(len(origins), count, len(grid)).sum(axis=0)
+            data["frontier_window"] = _frontier_frame(grid, mu, curves_w,
+                                                      total, count)
+            kept = [spectral.integrate(grid, curve, mu) / len(origins)
+                    for curve in curves_w]
+            print(f"  window {window[0]:+8.3f} .. {window[1]:+8.3f} eV"
+                  " (absolute), states below E_F per centre"
+                  + "".join(f"   AB{number + 1} {value:5.3f}"
+                            for number, value in enumerate(kept))
+                  + f"   total {sum(kept):5.3f}")
 
-    paths.append(timing.timed_call(
-        "spectral: COHP",
-        _cohp_report, dump, cell, grid, mu, sigma, columns, origins,
-        shells, out_dir, tag))
-    for path in paths:
-        print(f"  saved {path}")
-    return paths
+        data["cohp"] = timing.timed_call(
+            "spectral: COHP", _cohp_report, dump, cell, grid, mu, sigma,
+            columns, origins, shells, names)
+        return data

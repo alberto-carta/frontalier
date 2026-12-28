@@ -21,6 +21,7 @@ import time
 from contextlib import contextmanager
 
 QUIET = os.environ.get("FRONTALIER_QUIET", "").strip() not in ("", "0")
+ENABLED = not QUIET
 WIDTH = 74
 STAGES = []          # [(title, seconds)] in the order they ran
 

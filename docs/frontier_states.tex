@@ -1,0 +1,607 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=1.75cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,tabularx,array}
+\usepackage[table]{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,shapes.geometric}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\usepackage{microtype}
+\setlist{nosep,leftmargin=1.3em}
+\newcommand{\code}[1]{\texttt{\small\detokenize{#1}}}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{2.5pt}
+\setlength{\emergencystretch}{2em}
+\renewcommand{\arraystretch}{1.05}
+\definecolor{boxblue}{HTML}{E8F0FA}
+\definecolor{boxgrey}{HTML}{F2F2F2}
+\definecolor{boxgreen}{HTML}{EAF5EA}
+\tikzset{
+  nblue/.style={draw=black!55, rounded corners=2pt, fill=boxblue,
+               align=center, font=\scriptsize, inner sep=2.5pt,
+               text width=9.2cm},
+  ngrey/.style={draw=black!55, rounded corners=2pt, fill=boxgrey,
+                align=center, font=\footnotesize, inner sep=3.5pt},
+  narr/.style={-{Latex[length=1.6mm]}, draw=black!65},
+  nbstep/.style={draw=black!55, rounded corners=2pt, fill=boxblue,
+               align=center, font=\footnotesize, inner sep=3pt,
+               text width=4.3cm},
+  ngreen/.style={draw=black!45, rounded corners=2pt, fill=boxgreen,
+               align=center, font=\footnotesize, inner sep=3pt,
+               text width=3.6cm},
+}
+\usepackage{titlesec}
+\titlespacing*{\section}{0pt}{1.2ex plus .2ex}{0.6ex}
+\titlespacing*{\subsection}{0pt}{1.0ex plus .2ex}{0.4ex}
+\setlength{\abovedisplayskip}{4pt plus 1pt}
+\setlength{\belowdisplayskip}{4pt plus 1pt}
+\setlength{\abovedisplayshortskip}{2pt}
+\setlength{\belowdisplayshortskip}{2pt}
+\setlength{\textfloatsep}{8pt}
+\title{\vspace{-1.9cm}\Large\textbf{Extracting the frontier (AB) states}\\[2pt]
+\large how \code{frontalier} gets from a projector dump to $H_{loc}$ and $n_{occ}$}
+\date{}
+\author{}
+\begin{document}
+\maketitle
+\vspace{-1.55cm}
+
+{\small\itshape Working note. The code is the reference:
+\code{src/frontalier/local\_model.py}, \code{analysis.py}, \code{operators.py}.
+Numbers quoted below come from \code{NiO/WANNIER\_NOTES.md} (pd-square
+Wannierisation) and \code{tests/test\_integration.py}.}
+
+\section*{0\quad The short version}
+
+The AB states are \textbf{not} read off the band structure, and there is no band
+window that guarantees them. They are obtained in three moves:
+
+\begin{enumerate}[leftmargin=1.4em]
+\item \textbf{Real space} -- grow a cluster (one transition metal plus its ligand
+shell), build its Hamiltonian from $H(R)$, diagonalise it, keep the \code{count}
+highest eigenstates. Those are the antibonding partners of the metal $d$ shell.
+\item \textbf{Momentum space} -- rewrite those cluster eigenvectors as $U(k)$, so
+they can be contracted with the crystal projectors.
+\item \textbf{Orthonormalise at every $k$} -- the clusters of different metal atoms
+share ligands and therefore overlap; a Loewdin rotation inside each $k$ turns the
+set into a true projector, and only then are $H_{loc}$ and $n_{occ}$ meaningful.
+\end{enumerate}
+
+\begin{center}
+\begin{tikzpicture}[node distance=2.2mm]
+\node[nblue] (a) {PwDump: \code{kfrac}, \code{weights}, \code{energies}, \code{proj}};
+\node[nblue, below=of a] (b) {\code{fragments.coordination\_shell} -- neighbours + cell images $R$};
+\node[nblue, below=of b] (c) {\code{local\_model.fragment\_states} -- 23 states $(\mu,R_a)$};
+\node[nblue, below=of c] (d) {\code{fragment\_hamiltonian} -- $H^{\mathrm{frag}}_{ab}=H_{\mu_a\nu_b}(R_b-R_a)$};
+\node[nblue, below=of d] (e) {\code{diagonalise} -- 23 fragment levels};
+\node[nblue, below=of e] (f) {\code{highest\_states} -- top 5 = the AB states};
+\node[nblue, below=of f] (g) {\code{bloch\_columns} -- $U(k)$, $n_k\times n_{\mathrm{orb}}\times5$};
+\node[nblue, below=of g] (h) {\code{orthonormal\_per\_k} -- Loewdin inside each $k$};
+\node[nblue, below=of h] (i) {$H_{loc}$, $n_{occ}$ -- \code{operators.hamiltonian}, \code{density\_matrix}};
+\foreach \x/\y in {a/b,b/c,c/d,d/e,e/f,f/g,g/h,h/i} \draw[narr] (\x) -- (\y);
+\end{tikzpicture}
+\end{center}
+
+
+\section*{1\quad What the frontier is, and why it needs extracting}
+
+A DFT+DMFT or cRPA study wants, per transition metal, the five $d$ states that sit
+at the Fermi level, together with their local Hamiltonian $H_{loc}$ and their
+occupation matrix $n_{occ}$.
+
+The dump does not contain that object. It contains a \emph{whole} Hilbert space --
+the orbitals listed in the \code{.amn}, over every band of the nscf -- in a
+delocalised Bloch representation. The five $d$ states are a \textbf{subspace} of
+it, and a subspace has no unique representative: any unitary rotation inside it is
+equally ``the'' five states.
+
+So the construction has to add information. It adds chemistry, in the form of a
+real-space cluster:
+
+\begin{quote}
+the $d$ states of one metal are the antibonding combinations of that metal's $d$
+orbitals with the $p$ orbitals of its nearest ligands.
+\end{quote}
+
+Everything below is the bookkeeping needed to turn that sentence into numbers that
+are (i) orthonormal, (ii) expressible in the crystal's own gauge, and (iii)
+reproducible from the dump alone.
+
+\section*{2\quad Inputs and conventions}
+
+\code{qe\_dump.load(prefix)} and \code{wannier.projector\_dump(eig, u\_mat, win)}
+return the same frozen dataclass:
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l l X@{}}
+\toprule
+field & shape & meaning \\
+\midrule
+\code{kfrac} & $(n_k,3)$ & k-points in \textbf{crystal} coordinates \\
+\code{weights} & $(n_k,)$ & $\sum_k w_k=1$ \textbf{per spin channel} \\
+\code{energies} & $(n_k,n_b)$ & band energies, eV \\
+\code{proj} & $(n_k,n_b,n_{\mathrm{orb}})$ & $P_{b\mu}(k)=\langle\phi_\mu|\psi_{bk}\rangle$, complex \\
+\code{orbitals} & list & one \code{Orbital} per projector row \\
+\code{nbands\_total} & int & bands present before any selection \\
+\code{spin\_degeneracy} & float & 2 for a non-magnetic run \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Three conventions carry real weight downstream:
+
+\begin{itemize}
+\item \textbf{Indices.} 0-based inside the library, 1-based only at the file
+boundary (\code{.amn} header, \code{.kpt}/\code{.eig} columns). A neighbour's
+\code{site} is 1-based so it can be compared with \code{Orbital.atom} directly.
+\item \textbf{The \code{n} of the \code{.amn} header is not chemistry.}
+\code{projwfc.x} writes the index of the wavefunction \emph{inside the
+pseudopotential}; the O $2s$ comes out as \code{n=1} and a Fe PAW writes its $d$
+channel as \code{n=5}. \code{orbitals.select} therefore drops the requested
+\code{n} when it matches nothing and falls back to species $+$ angular momentum.
+\item \textbf{The two front ends are interchangeable.} For wannier90, $P[k,b,n]=\overline{U[k,b,n]}$ and \code{wf\_orbitals} rebuilds the
+orbital table from \code{WF\_SHELLS}; nothing after step 2 knows which one
+produced the dump.
+\end{itemize}
+
+\section*{3\quad Step 1 -- the coordination shell}
+
+\begin{center}\code{shell = fragments.coordination\_shell(cell, "Ni1", 2.3)}\end{center}
+
+Returns \code{Neighbour(site, name, species, image, distance)}, sorted by
+(distance, name). With the centre at $\tau_c$ in cell 0 and the neighbour at
+$\tau_n$ in cell $R$,
+\[
+\mathbf{d}=(\tau_n+R-\tau_c)\cdot\mathbf{a}.
+\]
+
+Two decisions are worth knowing:
+
+\begin{itemize}
+\item \textbf{The search is the pure-Python one.}
+\code{Lattice.get\_points\_in\_sphere\_py} is used instead of
+\code{Structure.get\_neighbors}, because the Cython
+\code{find\_points\_in\_spheres} \textbf{misses a genuine neighbour} in this cell:
+for Ni2 at $(-0.5,1.5,-0.5)$ it returns 5 O at 2.0894~\AA{} while brute force finds
+6 (the \code{O4(1,1,-1)} image is dropped). The cells of interest hold a handful of
+atoms, so the slower reference implementation is affordable and verifiable.
+\item \textbf{\code{image} is the load-bearing field.} The shell wraps the cell
+boundary, so some ligands around Ni1 live in $(0,0,0)$ and others in
+$(-1,1,0)$ etc. That $R$ is exactly the translation
+$H_{\mu\nu}(R)=\langle\mu 0|H|\nu R\rangle$ needs in step 3. Losing it silently
+builds the fragment from the wrong cells.
+\end{itemize}
+
+The radius is a physical choice, not a tolerance, and the drivers record why:
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l c X@{}}
+\toprule
+compound & radius & what it must include / exclude \\
+\midrule
+NiO, FeO, SrVO$_3$, LaTiO$_3$, LaVO$_3$, LuNiO$_3$ & 2.3~\AA{} & the 6 O (1.96--2.09~\AA), nothing else \\
+Nb$_3$Cl$_8$ & 2.7~\AA{} & the 6 Cl (2.43--2.66~\AA); 3.0~\AA{} would also take the Nb$_3$ trimer (2.81~\AA) \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{fragments.expand\_atoms} lets a driver write \code{["Ti"]} in a cell with
+four Ti and get four fragments, so the report can never show fewer fragments than
+asked for.
+
+\section*{4\quad Step 2 -- the fragment basis}
+
+\code{local\_model.fragment\_states} builds, in this order: the \textbf{origin's}
+orbitals (those matching \code{selection}) in cell $(0,0,0)$; then, for each
+neighbour, its orbitals in the \textbf{neighbour's own cell} \code{image}.
+
+\[
+\text{fragment basis}=\{(\mu,R_a)\},\qquad
+|\text{NiO octahedron}\rangle = 5+6\times 3 = 23 \text{ states}
+\]
+
+The basis is therefore \emph{orbitals at a cell}, not \emph{orbitals of the
+cluster}. The distinction matters twice:
+
+\begin{itemize}
+\item two neighbours of the same species are different \code{.amn} rows in
+different cells, and they must stay distinct -- the hopping between them is what
+makes the model a cluster rather than a molecule;
+\item the 23 states live on only \textbf{11 unique \code{.amn} rows} (5 Ni $d$ $+$
+2 O $\times$ 3 $p$). The repeats are the same function seen in different cells,
+i.e.\ one function up to a Bloch phase. Harmless in real space, but it must be
+handled in $k$ space (step 7, and \code{spectral.orthonormal}).
+\end{itemize}
+
+\code{selection} is the only chemistry in the whole pipeline:
+\code{["Ni 3d", "O 2p"]} means the model \emph{is} $d+p$. Adding \code{"O 1s"} (the
+projected O $2s$) grows the basis to 29 states and is offered as a commented line
+in every driver.
+
+\section*{5\quad Step 3 -- the cluster Hamiltonian}
+
+The crystal operator is the Fourier transform of the band structure, written in
+the projector basis:
+\[
+A_{\mu\nu}(R)=\sum_k w_k\,e^{-2\pi i k\cdot R}\sum_b c_{kb}\,
+P_{\mu,kb}P^{*}_{\nu,kb}
+\]
+with $c=\varepsilon$ for the Hamiltonian (eV) and $c$ the Fermi--Dirac occupations
+for the density matrix. The fragment then only reads it by index:
+\[
+H^{\mathrm{frag}}_{ab}=H^{(R_b-R_a)}_{\mu_a\nu_b}.
+\]
+
+Three implementation details from \code{fragment\_hamiltonian}:
+
+\begin{itemize}
+\item \textbf{Cost.} Only the orbital rows and the $R$ vectors the fragment needs
+are built: $O(n^2_{\mathrm{frag}})$ instead of $O(n^2_{\mathrm{orb}})$ per $R$. On a
+168-orbital cell with 20-atom fragments that is 12~s versus 0.3~s per fragment.
+\item \textbf{Hermiticity.} For $R\ne0$ a single block is \emph{not} Hermitian; only
+$A(R)^\dagger=A(-R)$ holds. The assembled cluster is Hermitian because every
+$(a,b)$ is paired with $(b,a)$ at $-R$, and \code{diagonalise} symmetrises anyway
+as insurance.
+\item \textbf{No orthogonalisation.} The fragment lives in the ortho-atomic basis,
+orthonormal by construction, so sub-diagonalising is a plain \code{eigh} -- no
+overlap matrix, no generalised eigenproblem.
+\end{itemize}
+
+\code{coupling} (optional) rescales every hopping between \emph{different} shells
+-- in practice $d$--$p$ -- and leaves $d$--$d$ / $p$--$p$ alone: 1.0 is the
+projection as it comes out, 0.0 switches hybridisation off, and intermediate
+values bring the model to a prescribed filling.
+
+\section*{6\quad Step 4 -- sub-diagonalisation, and what comes out}
+
+\code{eigh} of the $23\times23$ cluster gives 23 levels. They are not arbitrary:
+with 5 $d$ and 18 $p$ states, exactly as many ligand combinations as there are $d$
+orbitals can hybridise.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l c X l@{}}
+\toprule
+block & count & character & NiO position \\
+\midrule
+\textbf{AB} & 5 & metal $d$ pushed \textbf{up} by the $d$--$p$ hopping & 13.4370 $\times3$ ($t_{2g}$), 14.4095 $\times2$ ($e_g$) eV \\
+\textbf{B} & 5 & the ligand combination pushed \textbf{down} & bottom of the $p$ manifold \\
+non-bonding ligand & 13 & no $d$ partner left & $p$ manifold \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{center}
+\begin{tikzpicture}[node distance=1.1cm and 2.2cm]
+\node[ngrey] (d) {5 Ni $d$\\$\sim$13.4 eV};
+\node[ngrey, below=1.9cm of d] (p) {18 O $p$\\$\sim$6--11 eV};
+\node[ngreen, right=of d, yshift=0.55cm] (ab) {\textbf{AB} (5)\\antibonding,\\top of the cluster};
+\node[ngreen, below=0.35cm of ab] (b) {\textbf{B} (5)\\bonding,\\bottom of $p$};
+\node[ngreen, below=0.35cm of b] (n) {13 states\\exactly\\non-bonding};
+\draw[narr] (d) -- (ab);
+\draw[narr] (p.east) -- ++(0.55,0) |- (b.west);
+\draw[narr] (p.east) -- ++(0.55,0) |- (n.west);
+\end{tikzpicture}
+\end{center}
+
+The physics is in the composition, not the energy: the NiO $e_g$ AB state is
+\textbf{28.5\,\% O $p$}, a genuine antibonding orbital. The maximally localised
+Wannier function for the same state carries 22.9\,\% -- which is exactly why the
+fragment and the frontier differ slightly in \code{WANNIER\_NOTES.md} \S6: the
+difference is the localisation penalty, not an error.
+
+\code{local\_model.d\_character(model)} is the diagnostic: $|c_{\mu s}|^2$ summed
+over the $l=2$ states, per fragment eigenstate. It is 1 for a pure metal state,
+$\sim$0 for a ligand state, and its ordering is what the alternative of step 5
+uses.
+
+\section*{7\quad Step 5 -- the extraction itself}
+
+\begin{center}
+\code{energies, vectors, chosen = local\_model.highest\_states(}\\
+\code{model.eigenvalues, model.eigenvectors, count=5)}
+\end{center}
+
+One line: \code{argsort} descending, take the first \code{count}, re-sort
+ascending. The AB states are \textbf{the top of the cluster spectrum}, and that is
+the definition of antibonding -- nothing here consults the band structure, and
+nothing here uses \code{d\_character}.
+
+There are deliberately two ways to pick states, and they answer different
+questions:
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l l X@{}}
+\toprule
+function & picks by & used for \\
+\midrule
+\code{highest\_states} & \textbf{energy} (top \code{count}) & the frontier subspace: $H_{loc}$, $n_{occ}$, the AB DOS \\
+\code{character\_groups} & \textbf{$d$ weight} (top \code{count}, next \code{count}, rest) & the AB / B / ligand partition behind the DOS and COHP panels \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{character\_groups} must sort by character because its job is to find the
+\emph{bonding} partners, and those sit at the bottom of the manifold where an
+energy cut would never look. \code{count} is reused for both blocks, which is
+legitimate: the number of antibonding states equals the number of bonding ones,
+and both equal the number of $d$ orbitals.
+
+\code{analysis.fragment\_report} prints three residuals worth reading:
+$\max|H-H^\dagger|$, $\|HV-VE\|$ and $\max_\mu|\sum|c|^2-1|$. Typical values are
+$10^{-16}$, $10^{-14}$, $10^{-15}$; a non-zero third entry means the \code{eigh}
+did not produce a complete basis, which in practice means the fragment matrix was
+assembled from the wrong $R$ offsets.
+
+\section*{8\quad Step 6 -- back to Bloch space}
+
+The eigenvectors are real-space objects, the projectors are $k$-dependent. To
+contract them, each chosen eigenvector becomes a function of $k$:
+\[
+U_{\mu s}(k)=\sum_{a:\,(\mu,R_a)}\overline{c_{as}}\;e^{+2\pi i\,k\cdot R_a},
+\qquad (n_k,\,n_{\mathrm{orb}},\,5).
+\]
+\code{bloch\_columns} builds this over the \textbf{full} \code{.amn} orbital set,
+so rows the fragment does not touch stay zero and \code{operators.k\_to\_R} can
+consume it without reindexing.
+
+The two signs are the classic trap, and the docstring records the measurement:
+\code{k\_to\_R} applies the transform \textbf{from the right}, so these are
+\emph{bra} coefficients -- conjugate $c$ and use $+2\pi i k\cdot R$. The check
+\code{k\_to\_R(..., transform=U)[m,m]} against the fragment eigenvalues agrees to
+$5\times10^{-14}$ with the $+$ sign, and misses by \textbf{0.49~eV} on the on-site
+energy with the $-$ sign. The opposite holds in \code{spatial}, where the coefficient is
+$\sum_b U[n,b]\,\overline{P[b,\mu]}$ and needs the plain $U$: the conjugate
+there spreads a state over every cell (0.005 instead of 0.58).
+
+\section*{9\quad Step 7 -- orthonormalising at every $k$}
+
+With two centres, 10 columns are concatenated: $(n_k,n_{\mathrm{orb}},10)$. They are
+not orthogonal, because Ni1 and Ni2 share the same oxygens:
+\[
+S=\sum_k w_k\,U(k)^\dagger U(k),\qquad
+\text{NiO: eigenvalues } 0.9048\ldots 1.0952 .
+\]
+\code{overlap} returns that $S$ for the report. The rotation itself is done per
+$k$:
+\[
+G(k)=U(k)^\dagger U(k),\qquad U(k)\leftarrow U(k)\,G(k)^{-1/2},
+\]
+computed as $V\,\mathrm{diag}(\lambda^{-1/2})\,V^\dagger$ from one small
+\code{eigh} per $k$ -- and \emph{not} as a Cholesky factor, because the point is to
+be able to \emph{print} the eigenvalue spread, which \code{orthonormal\_per\_k}
+does when \code{FRONTALIER\_TIMING} is set:
+
+\begin{center}
+\code{[loewdin] 216 rotations of 10 states S eigenvalues 0.904800 .. 1.095200}\\
+\code{    k 1   S 0.904812 .. 1.095188   condition 1.210353}
+\end{center}
+
+That condition number is the honest diagnostic of how hard the rotation works:
+$\sim$1.0 for a single octahedron, $\sim$1.21 for two centres, and a runaway value
+means the fragment is growing towards linear dependence. If the smallest
+eigenvalue collapses (\code{values.min() <= 1e-8 * max}), \code{orthonormal\_per\_k}
+\textbf{raises} instead of returning noise -- that is the ``cluster grew past
+4.5~\AA'' failure.
+
+\begin{center}
+\begin{tikzpicture}[node distance=0.9cm and 1.0cm]
+\node[nbstep, text width=3.0cm] (e) {eigenvectors $c$\\$23\times5$ per origin};
+\node[nbstep, text width=3.4cm, right=of e] (u) {$U(k)$ from $c$ and the images $R_a$\\$n_k\times n_{\mathrm{orb}}\times10$};
+\node[nbstep, text width=3.2cm, right=of u] (g) {$G(k)=U^\dagger U$\\one \code{eigh} per $k$};
+\node[ngreen, text width=3.0cm, right=of g] (r) {rotated $U$\\$=U\,G^{-1/2}$};
+\node[nbstep, text width=3.0cm, below=0.75cm of r] (h) {$H_{loc}$\\\code{k\_to\_R eps}};
+\node[nbstep, text width=3.0cm, below=0.75cm of h] (n) {$n_{occ}$\\\code{k\_to\_R f(eps)}};
+\node[ngrey, text width=2.6cm, below=0.75cm of g] (s) {$S$ k-averaged\\for the report};
+\draw[narr] (e) -- (u);
+\draw[narr] (u) -- (g);
+\draw[narr] (g) -- (r);
+\draw[narr] (r) -- (h);
+\draw[narr] (h) -- (n);
+\draw[narr, dashed] (u) |- (s);
+\end{tikzpicture}
+\end{center}
+
+\subsection*{Why the $k$-average is not enough}
+
+A single $k$-independent $S^{-1/2}$ is cheaper and looks harmless. It is not: after
+it the states are orthonormal \emph{on average only}, so at a given $k$ they do not
+form a projector and
+\[
+\sum_b\big|\langle b|s\rangle\big|^2 \;\ne\;
+\big[\text{projection of band } b \text{ on the model space}\big].
+\]
+Every quantity built from those amplitudes is then undercounted -- $n_{occ}$, its
+trace, the partial DOS. The measured cost was a factor of the whole analysis:
+\textbf{7.6502 electrons and $e_g=0.4517$} instead of \textbf{7.9837 and 0.5205}.
+The per-$k$ version is exact
+($\max_k\|U^\dagger U-I\|\sim4\times10^{-15}$) and costs one $10\times10$
+\code{eigh} per k-point.
+
+\section*{10\quad Step 8 -- dressing with the crystal}
+
+\[
+H^{loc}_{ss'}=\sum_k w_k\sum_b\varepsilon_{kb}\,(PU)_{bs}(PU)^{*}_{bs'},
+\qquad
+n^{loc}_{ss'}=\sum_k w_k\sum_b f(\varepsilon_{kb})\,(PU)_{bs}(PU)^{*}_{bs'}
+\]
+
+The transform enters \textbf{at the projector level}; no real-space matrix is ever
+rotated. The projectors of the chosen states are $PU$, so \code{k\_to\_R} needs no
+new code path and the same function serves the crystal and the model.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{4.0cm}>{\raggedright\arraybackslash}p{2.3cm}>{\raggedright\arraybackslash}p{2.2cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+quantity & fragment & after Loewdin & frontier Wannierisation \\
+\midrule
+$H_{loc}$ ($t_{2g}$) & 13.4370 $\times3$ & 13.4370 $\times3$ & 13.4602 $\times3$ \\
+$H_{loc}$ ($e_g$) & 14.4095 $\times2$ & 14.4095 $\times2$ & 14.4469, 14.4472 \\
+$n_{occ}$ eigenvalues & 0.9834 $\times3$ / 0.5205 $\times2$ & per-$k$ exact & 0.9835, 0.9829, 0.9829 / 0.5194, 0.5193 \\
+electrons per spin, 10 states & 7.9837 & 7.9837 & 7.9760 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{analysis.frontier\_report} prints the invariants that should hold
+($\max|H_{loc}-H_{loc}^\dagger|$, $\max|n_{occ}-n_{occ}^\dagger|$,
+$\mathrm{tr}\,n_{occ}$) and, per $k$, $\max|U^\dagger U-I|$ -- the direct
+certificate that step 7 worked.
+
+\section*{11\quad How the construction is verified}
+
+The pipeline is checked against things that do not come out of itself:
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{4.0cm}>{\raggedright\arraybackslash}X l@{}}
+\toprule
+check & what it proves & function \\
+\midrule
+$H(R)$ rebuilt from $(\varepsilon,P)$ vs a written \code{\_hr.dat} & $H(R)$ is derived correctly (agrees to $10^{-15}$~eV inside the k-mesh box) & \code{hr\_dat\_check} \\
+$\max_k\|U^\dagger U-I\|$ & the rotation is a projector & \code{frontier\_report} \\
+$n_b\ge n_{\mathrm{orb}}$, $\sum_b|P|^2>0.95$ & the dump spans its own orbitals; otherwise every weight is an underestimate & \code{dump\_summary}, test \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The regression cases read their settings out of the driver next to the data
+(\code{importlib} on \code{run\_nloc.py}, without running \code{main}), so a test
+and the calculation it checks cannot drift apart:
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l c c c@{}}
+\toprule
+compound & electrons per spin in the model & formal value & $t_{2g}$ / $e_g$ levels (eV) \\
+\midrule
+NiO & 7.8576 $\pm$ 0.02 & 8 (2 $\times$ Ni $d^8$, /2) & 13.542 / 14.374 $\pm$ 0.05, 0.06 \\
+FeO & 2.9948 $\pm$ 0.02 & 3 (Fe $d^6$, /2) & 14.008 / 15.064 \\
+KCuF$_3$ & 4.4311 $\pm$ 0.02 & 4.5 (Cu $d^9$, /2) & 4.670 / 5.174 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+These come from the projwfc dumps, hence the third-decimal difference from
+\S10.
+
+\section*{12\quad Variants of the same machinery}
+
+\subsection*{12.1 The energy window}
+
+\code{local\_model.window\_frontier} keeps only the part of the columns that the
+bands inside $[e_{\min},e_{\max}]$ can carry, then redoes the Loewdin:
+\[
+\tilde U=(P\Theta)^\dagger(P\Theta)\,U,\qquad
+\Theta_b=\mathbb{1}[e_{\min}\le\varepsilon_b\le e_{\max}].
+\]
+
+\begin{center}
+\begin{tikzpicture}[node distance=0.6cm and 0.9cm]
+\node[nbstep, text width=2.6cm] (a) {frontier\\columns $U(k)$};
+\node[nbstep, text width=3.0cm, right=of a] (b) {mask bands inside\\the window};
+\node[nbstep, text width=3.4cm, right=of b] (b2) {project back to the\\orbital basis};
+\node[nbstep, text width=2.7cm, right=of b2] (c) {pseudo-inverse\\Loewdin};
+\node[ngreen, text width=2.6cm, below=0.6cm of c] (d) {$H_{loc}$, $n_{occ}$,\\per-state DOS};
+\draw[narr] (a) -- (b);
+\draw[narr] (b) -- (b2);
+\draw[narr] (b2) -- (c);
+\draw[narr] (c) -- (d);
+\end{tikzpicture}
+\end{center}
+
+The second orthonormalisation must tolerate a null space -- a narrow window can
+hold fewer independent bands than states -- which is why this branch uses
+\code{spectral.orthonormal} and not \code{orthonormal\_per\_k}. It is used by
+LaTiO$_3$, LaVO$_3$ and LuNiO$_3$ with \code{WINDOW = (EF-2, EF+4)} in absolute
+eV; in NiO it takes the fragment space from ``99.3--99.5\,\% inside the frontier''
+to principal cosines \textbf{1.000000}, with $H_{loc}$ landing within 2--4~meV.
+
+\subsection*{12.2 Forcing a filling}
+
+\code{fragment(..., coupling=x)} scales the inter-shell hoppings until the model
+holds a target electron count (NiO: $x=0.371$ for 8 electrons per spin). Its
+$H_{loc}$ lands $\sim$150~meV low, so it is a calibrated model, not a route to the
+frontier Hamiltonian.
+
+\subsection*{12.3 The spectral partition}
+
+\code{analysis.\_dressed\_columns} orthonormalises all 23 states \textbf{once, as a
+whole}, then splits them into AB / B / ligand; done group by group the partition
+property would break, and the group DOS and COHP shares would no longer add up.
+
+\section*{13\quad Failure modes, and what to look at}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}X X@{}}
+\toprule
+symptom & diagnostic \\
+\midrule
+occupations too small, $e_g\approx0.45$ instead of 0.52 & Loewdin done on the $k$-average; \\
+ & $\max_k\|U^\dagger U-I\|\gg10^{-12}$ in \code{frontier\_report} \\
+on-site energies off by $\sim$0.5~eV & wrong sign / missing conjugation in \code{bloch\_columns}; \\
+ & compare \code{k\_to\_R(transform=U)[m,m]} with the fragment eigenvalues \\
+state spread over every cell in \code{spatial} & conjugated the wrong factor there; total weight per state $\ll1$ \\
+\code{ValueError: linearly dependent} & radius too large: the 5 ``most d-like'' states stop being antibonding; the overlap spectrum collapses at some $k$ \\
+every weight underestimates & \code{nbnd < norb} in the nscf; \code{dump\_summary} warns, the completeness test fails \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section*{14\quad Where the code is}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}l X l@{}}
+\toprule
+step & function & file \\
+\midrule
+shell & \code{coordination\_shell}, \code{expand\_atoms}, \code{resolve\_atoms} & \code{fragments.py} \\
+basis & \code{fragment\_states}, \code{FragmentState.label} & \code{local\_model.py} \\
+cluster $H$ & \code{fragment\_hamiltonian}, \code{operators.hamiltonian} & \code{local\_model.py}, \code{operators.py} \\
+diagonalise & \code{diagonalise}, \code{mixing}, \code{shell\_mixing}, \code{d\_character} & \code{local\_model.py} \\
+pick & \code{highest\_states}, \code{character\_groups} & \code{local\_model.py} \\
+Bloch columns & \code{bloch\_columns}, \code{overlap} & \code{local\_model.py} \\
+orthonormalise & \code{orthonormal\_per\_k}, \code{spectral.orthonormal} & \code{local\_model.py}, \code{spectral.py} \\
+dress & \code{Frontier}, \code{frontier}, \code{window\_frontier} & \code{local\_model.py} \\
+report & \code{fragment\_report}, \code{frontier\_report}, \code{hr\_dat\_check} & \code{analysis.py} \\
+drive & settings + \code{figures()} + \code{main()} & \code{<material>/run\_nloc.py} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Run any driver with
+
+\begin{center}
+\code{conda run -n pymatgen\_env --no-capture-output env MPLBACKEND=Agg python run\_nloc.py}
+\end{center}
+
+\code{MPLBACKEND=Agg} is not optional in a headless terminal: \code{plots.py} sets
+the Agg backend on import, but anything that reaches \code{plt.show()} will hang.
+
+\section*{15\quad Limits, and what is still open}
+
+\begin{itemize}
+\item \textbf{Square runs only, for $n_{occ}$.} All real-space quantities
+($H^{\mathrm{frag}}$, the window, $H_{loc}$) come from $H(R)$ and work on a
+disentangled wannier90 run too; the projected occupations need the Wannier
+functions' \emph{band amplitudes}, and wannier90 never writes the rotation that
+would produce them from a \code{\_u\_dis.mat}.
+\item \textbf{The window is the weak point in $5d$ materials.} In NiO the $d$ and
+$p$ manifolds are separated by 0.28~eV and the kept/dropped margin is clean
+($d$ weight $\ge0.536$ kept, $\le0.468$ dropped). In a strongly entangled oxide
+the margin collapses and the number of states inside the window starts to vary
+with $k$; that count line is the diagnostic, and a proper smooth-gauge
+disentanglement would be the honest next step.
+\item \textbf{Data coverage.} \code{SrIrO3/} holds pseudopotentials only. The
+integration tests skip silently when \code{FRONTALIER\_DATA} does not point at
+the material folders, so a clean \code{pytest} run is not evidence that the
+construction still reproduces the reference numbers.
+\item \textbf{This note.} The two copies (\code{.md} and \code{.pdf}) are
+typeset separately and kept in step by hand; merging them on a single source is
+the obvious cleanup.
+\end{itemize}
+
+\vfill
+{\footnotesize\itshape Rebuild: \code{pdflatex docs/frontier\_states.tex}.
+Markdown twin: \code{docs/frontier\_states.md}. No \code{pandoc} on this machine,
+so the two are kept in step by hand.}
+
+\end{document}
