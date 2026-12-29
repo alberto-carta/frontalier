@@ -1,55 +1,37 @@
-"""Integration tests for local_model per-k Loewdin frontier models."""
+"""Integration tests for fragment_model per-k Loewdin frontier models."""
 
 import numpy as np
 import pytest
 
-from frontalier import local_model
+from frontalier import real_space
 
 
-def _pre_lowdin_columns(material):
-    """The selected Bloch columns of every origin, before Loewdin."""
-    blocks = []
-    for model in material.models:
-        _, _, chosen = local_model.highest_states(
-            model.eigenvalues, model.eigenvectors, count=5)
-        blocks.append(local_model.bloch_columns(
-            model.states, model.eigenvectors, chosen,
-            material.dump.kfrac, material.dump.norb,
-        ))
-    return np.concatenate(blocks, axis=2)
-
-
-def test_local_model_lowdin_columns_are_orthonormal_per_k(material):
+def test_fragment_model_lowdin_columns_are_orthonormal_per_k(material):
     """Per-k Loewdin must turn the frontier columns into a projector."""
-    frontier = material.frontier
-    n_states = len(material.reference.origin_labels) * 5
-
-    assert frontier.origins == list(material.reference.origin_labels)
-    assert frontier.columns.shape == (
-        material.dump.nk, material.dump.norb, n_states)
-
-    gram = np.einsum(
-        "kma,kmb->kab", frontier.columns.conj(), frontier.columns)
-    assert np.allclose(gram, np.eye(n_states), atol=1e-10)
+    n_states = sum(len(chosen) for chosen in material.selected)
+    for columns in (material.lowdin_columns, material.columns):
+        gram = np.einsum("kma,kmb->kab", columns.conj(), columns)
+        assert columns.shape == (
+            material.source.nk, material.source.norb, n_states)
+        assert np.allclose(gram, np.eye(n_states), atol=1e-10)
 
 
-def test_local_model_frontier_overlap_is_pre_lowdin_k_average(material):
-    """frontier.overlap must be the k-averaged overlap before the rotation."""
-    frontier = material.frontier
-    before = _pre_lowdin_columns(material)
+def test_fragment_model_frontier_overlap_is_pre_lowdin_k_average(material):
+    """The stored overlap must be the k-average before Loewdin."""
+    before = material.raw_columns
     expected = np.einsum(
-        "k,kma,kmb->ab", material.dump.weights, before.conj(), before)
+        "k,kma,kmb->ab", material.source.weights, before.conj(), before)
 
-    assert np.allclose(frontier.overlap, expected, atol=1e-10)
-    assert np.allclose(frontier.overlap, frontier.overlap.conj().T, atol=1e-10)
+    assert np.allclose(material.overlap, expected, atol=1e-10)
+    assert np.allclose(material.overlap, material.overlap.conj().T, atol=1e-10)
     assert np.isclose(
-        np.trace(frontier.overlap).real, before.shape[2], atol=1e-8)
+        np.trace(material.overlap).real, before.shape[2], atol=1e-8)
 
 
-def test_local_model_frontier_overlap_spectrum_matches_reference(material):
+def test_fragment_model_frontier_overlap_spectrum_matches_reference(material):
     """The pre-Lowdin overlap spectrum must match the reference range."""
     reference = material.reference
-    values = np.linalg.eigvalsh(material.frontier.overlap)
+    values = np.linalg.eigvalsh(material.overlap)
 
     if reference.overlap_min is None:
         assert np.allclose(values, 1.0, atol=1e-8)
@@ -58,34 +40,38 @@ def test_local_model_frontier_overlap_spectrum_matches_reference(material):
         assert values.max() == pytest.approx(reference.overlap_max, abs=0.005)
 
 
-def test_local_model_frontier_hloc_and_nocc_are_hermitian(material):
-    """The dressed local Hamiltonian and occupation matrix must be Hermitian."""
-    frontier = material.frontier
-    n_states = len(material.reference.origin_labels) * 5
+def test_state_result_hloc_and_nocc_are_hermitian(material):
+    """The frontier local Hamiltonian and occupation matrix must be Hermitian."""
+    n_states = material.result.nstates
+    hloc = material.result.real_space_hamiltonian()
+    nocc = material.result.real_space_occupation(material.mu, material.settings.KT)
 
-    assert frontier.hloc.shape == (n_states, n_states)
-    assert frontier.nocc.shape == (n_states, n_states)
-    assert np.allclose(frontier.hloc, frontier.hloc.conj().T, atol=1e-10)
-    assert np.allclose(frontier.nocc, frontier.nocc.conj().T, atol=1e-10)
+    assert hloc.shape == (n_states, n_states)
+    assert nocc.shape == (n_states, n_states)
+    assert np.allclose(hloc, hloc.conj().T, atol=1e-10)
+    assert np.allclose(nocc, nocc.conj().T, atol=1e-10)
 
 
-def test_local_model_frontier_levels_and_hloc_diagonal_match_reference(material):
-    """Per-origin levels and Hloc diagonals must reproduce the reference."""
+def test_state_result_levels_and_hloc_diagonal_match_reference(material):
+    """Per-origin levels and the unwindowed Hloc diagonal match the reference."""
     reference = material.reference
-    frontier = material.frontier
-
-    for index in range(len(reference.origin_labels)):
-        block = slice(5 * index, 5 * (index + 1))
-        assert np.allclose(
-            frontier.levels[block], reference.frontier_levels, atol=0.01)
-        diagonal = np.diag(frontier.hloc[block, block]).real
+    hloc = real_space.real_space_hamiltonian(
+        material.source, transform=material.lowdin_columns)
+    start = 0
+    for index, (fragment, selected) in enumerate(
+            zip(material.fragments, material.selected)):
+        levels = fragment.eigenvalues[list(selected)]
+        assert np.allclose(levels, reference.frontier_levels, atol=0.01)
+        stop = start + len(selected)
+        diagonal = np.diag(hloc[start:stop, start:stop]).real
         assert np.allclose(diagonal, reference.hloc_diagonal, atol=0.01)
+        start = stop
 
 
-def test_local_model_frontier_electron_count_matches_reference(material):
+def test_state_result_electron_count_matches_reference(material):
     """The trace of n_occ must reproduce the reference electron count."""
+    nocc = real_space.real_space_occupation(
+        material.source, material.mu, material.settings.KT,
+        transform=material.lowdin_columns)
     assert np.isclose(
-        np.trace(material.frontier.nocc).real,
-        material.reference.electrons,
-        atol=0.01,
-    )
+        np.trace(nocc).real, material.reference.electrons, atol=0.01)

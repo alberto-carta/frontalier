@@ -48,7 +48,8 @@
 \vspace{-1.55cm}
 
 {\small\itshape Working note. The code is the reference:
-\code{src/frontalier/local\_model.py}, \code{analysis.py}, \code{operators.py}.
+\code{src/frontalier/state\_builder/}, \code{fragment\_model.py},
+\code{reports.py}, \code{spectral\_analysis.py}.
 Numbers quoted below come from \code{NiO/WANNIER\_NOTES.md} (pd-square
 Wannierisation) and \code{tests/integration/frontalier/}.}
 
@@ -70,18 +71,74 @@ set into a true projector, and only then are $H_{loc}$ and $n_{occ}$ meaningful.
 
 \begin{center}
 \begin{tikzpicture}[node distance=2.2mm]
-\node[nblue] (a) {PwDump: \code{kfrac}, \code{weights}, \code{energies}, \code{proj}};
+\node[nblue] (a) {StateSource: \code{kfrac}, \code{weights}, \code{energies}, \code{projectors}};
 \node[nblue, below=of a] (b) {\code{fragments.coordination\_shell} -- neighbours + cell images $R$};
-\node[nblue, below=of b] (c) {\code{local\_model.fragment\_states} -- 23 states $(\mu,R_a)$};
-\node[nblue, below=of c] (d) {\code{fragment\_hamiltonian} -- $H^{\mathrm{frag}}_{ab}=H_{\mu_a\nu_b}(R_b-R_a)$};
+\node[nblue, below=of b] (c) {\code{build\_fragment\_states} -- 23 states $(\mu,R_a)$};
+\node[nblue, below=of c] (d) {\code{build\_fragment\_hamiltonian} -- $H^{\mathrm{frag}}_{ab}=H_{\mu_a\nu_b}(R_b-R_a)$};
 \node[nblue, below=of d] (e) {\code{diagonalise} -- 23 fragment levels};
-\node[nblue, below=of e] (f) {\code{highest\_states} -- top 5 = the AB states};
-\node[nblue, below=of f] (g) {\code{bloch\_columns} -- $U(k)$, $n_k\times n_{\mathrm{orb}}\times5$};
-\node[nblue, below=of g] (h) {\code{orthonormal\_per\_k} -- Loewdin inside each $k$};
-\node[nblue, below=of h] (i) {$H_{loc}$, $n_{occ}$ -- \code{operators.hamiltonian}, \code{density\_matrix}};
+\node[nblue, below=of e] (f) {\code{selection} -- top 5 = the AB states};
+\node[nblue, below=of f] (g) {\code{reembed\_columns} -- $U(k)$, $n_k\times n_{\mathrm{orb}}\times5$};
+\node[nblue, below=of g] (h) {\code{lowdin\_per\_k} -- Loewdin inside each $k$};
+\node[nblue, below=of h] (i) {$H_{loc}$, $n_{occ}$ -- \code{real\_space.real\_space\_hamiltonian}, \code{real\_space\_occupation}};
 \foreach \x/\y in {a/b,b/c,c/d,d/e,e/f,f/g,g/h,h/i} \draw[narr] (\x) -- (\y);
 \end{tikzpicture}
 \end{center}
+
+\subsection*{Current API (explicit state-builder stages)}
+
+Material scripts are plain top-level pipelines (no \code{main()} wrapper).
+\code{StateBuilder} owns the geometry/fragment configuration and exposes each
+stage explicitly; a \code{StateSource} reads the QE dump or a square Wannier90
+run and builds $H(R)$ from $(\varepsilon,P)$; an existing
+\code{<seed>\_hr.dat} is only checked, never used as input:
+
+\begin{center}
+\begin{minipage}{0.94\textwidth}
+\small
+\begin{verbatim}
+builder = StateBuilder(
+    source_seed="NiO/wannier_comparison/nio",
+    geometry="NiO/wannier_comparison/nio.2.nscf.in",
+    fragment_origins=["Ni1", "Ni2"], fragment_radius=2.3,
+    fragment_orbitals=["Ni 3d", "O 2p"],
+    result_seed="NiO/wannier_comparison/nio_frontier",
+)
+source = builder.read_source(spin_degeneracy=2)
+hr_check = builder.check_hr_dat()             # None if <seed>_hr.dat is absent
+dos = spectral_analysis.build_pdos(
+    source, mu=14.5257, pdos_groups=["Ni 3d", "O 2p"], sigma=0.08)
+grid = dos["energy"].to_numpy() + 14.5257
+cohp = spectral_analysis.build_cohp(
+    source, mu=14.5257, cohp_pairs=[("Ni 3d", "O 2p")],
+    sigma=0.08, grid=grid)
+fragments = builder.detect_fragments()
+fragments = builder.build_fragment_hamiltonians()
+fragments = builder.diagonalize_fragments()
+selected = builder.select_states(
+    Chain(ByCharacter(("Ni 3d",), 0.4), DirectIndex([-5, -4, -3, -2, -1])))
+raw_columns = builder.reembed(selected)
+columns = builder.lowdin(raw_columns)
+if WINDOW is not None:
+    columns = builder.project_bands(columns, WINDOW)
+    columns = builder.lowdin_window(columns)
+result = builder.make_result(columns, selected)
+paths = result.write()
+\end{verbatim}
+\end{minipage}
+\end{center}
+
+The default selector is \code{DirectIndex([-5,-4,-3,-2,-1])}.  A selector is a
+plain callable \code{selector(fragment, candidates) -> indices}, so custom
+rules need no subclassing; \code{Chain} feeds the survivors of one step to the
+next, and variable state counts per origin are allowed.  \code{StateResult}
+carries the new projectors $P_{\mathrm{new}}=PU$ and writes \code{.kpt},
+\code{.eig}, \code{.amn}, \code{\_hr.dat} and a JSON metadata sidecar without
+overwriting existing files unless \code{force=True}; it can be reloaded as a
+\code{StateSource}.  Selection matches species $+$ angular momentum, never QE's
+native wavefunction index $n$; reports print the native labels and the
+warning.  Wannier orbital labels are explicit, only square \code{\_u.mat} runs
+are accepted, and PDOS groups/COHP pairs are explicit lists or group objects
+(with \code{pdos.DEFAULT\_VALENCE\_SHELLS} as fallback).
 
 
 \section*{1\quad What the frontier is, and why it needs extracting}
@@ -110,8 +167,9 @@ reproducible from the dump alone.
 
 \section*{2\quad Inputs and conventions}
 
-\code{qe\_dump.load(prefix)} and \code{wannier.projector\_dump(eig, u\_mat, win)}
-return the same frozen dataclass:
+\code{StateSource.from\_seed(prefix)} (QE) and
+\code{StateSource.from\_seed(prefix, read\_mode="wannier90",
+atomic\_orbitals=...)} return the same frozen \code{StateBasis} subclass:
 
 \begin{center}
 \begin{tabularx}{\textwidth}{@{}l l X@{}}
@@ -121,9 +179,9 @@ field & shape & meaning \\
 \code{kfrac} & $(n_k,3)$ & k-points in \textbf{crystal} coordinates \\
 \code{weights} & $(n_k,)$ & $\sum_k w_k=1$ \textbf{per spin channel} \\
 \code{energies} & $(n_k,n_b)$ & band energies, eV \\
-\code{proj} & $(n_k,n_b,n_{\mathrm{orb}})$ & $P_{b\mu}(k)=\langle\phi_\mu|\psi_{bk}\rangle$, complex \\
-\code{orbitals} & list & one \code{Orbital} per projector row \\
-\code{nbands\_total} & int & bands present before any selection \\
+\code{projectors} & $(n_k,n_b,n_{\mathrm{orb}})$ & $P_{b\mu}(k)=\langle\phi_\mu|\psi_{bk}\rangle$, complex \\
+\code{atomic\_orbitals} & tuple or \code{None} & one \code{AtomicOrbital} per projector row \\
+\code{state\_labels} & tuple & one label per row (native QE or frontier) \\
 \code{spin\_degeneracy} & float & 2 for a non-magnetic run \\
 \bottomrule
 \end{tabularx}
@@ -134,15 +192,15 @@ Three conventions carry real weight downstream:
 \begin{itemize}
 \item \textbf{Indices.} 0-based inside the library, 1-based only at the file
 boundary (\code{.amn} header, \code{.kpt}/\code{.eig} columns). A neighbour's
-\code{site} is 1-based so it can be compared with \code{Orbital.atom} directly.
+\code{site} is 1-based so it can be compared with \code{AtomicOrbital.atom} directly.
 \item \textbf{The \code{n} of the \code{.amn} header is not chemistry.}
 \code{projwfc.x} writes the index of the wavefunction \emph{inside the
 pseudopotential}; the O $2s$ comes out as \code{n=1} and a Fe PAW writes its $d$
-channel as \code{n=5}. \code{orbitals.select} therefore drops the requested
-\code{n} when it matches nothing and falls back to species $+$ angular momentum.
+channel as \code{n=5}. \code{atomic\_orbitals.select\_atomic\_orbitals} therefore
+matches species $+$ angular momentum and never uses the requested \code{n}.
 \item \textbf{The two front ends are interchangeable.} For wannier90, $P[k,b,n]=\overline{U[k,b,n]}$ and \code{wf\_orbitals} rebuilds the
-orbital table from \code{WF\_SHELLS}; nothing after step 2 knows which one
-produced the dump.
+orbital table from the user's explicit Wannier labels; nothing after step 2
+knows which one produced the dump.
 \end{itemize}
 
 \section*{3\quad Step 1 -- the coordination shell}
@@ -192,7 +250,7 @@ asked for.
 
 \section*{4\quad Step 2 -- the fragment basis}
 
-\code{local\_model.fragment\_states} builds, in this order: the \textbf{origin's}
+\code{build\_fragment\_states} builds, in this order: the \textbf{origin's}
 orbitals (those matching \code{selection}) in cell $(0,0,0)$; then, for each
 neighbour, its orbitals in the \textbf{neighbour's own cell} \code{image}.
 
@@ -211,7 +269,7 @@ makes the model a cluster rather than a molecule;
 \item the 23 states live on only \textbf{11 unique \code{.amn} rows} (5 Ni $d$ $+$
 2 O $\times$ 3 $p$). The repeats are the same function seen in different cells,
 i.e.\ one function up to a Bloch phase. Harmless in real space, but it must be
-handled in $k$ space (step 7, and \code{spectral.orthonormal}).
+handled in $k$ space (step 7, and \code{spectral.orthonormalize\_columns}).
 \end{itemize}
 
 \code{selection} is the only chemistry in the whole pipeline:
@@ -233,7 +291,7 @@ for the density matrix. The fragment then only reads it by index:
 H^{\mathrm{frag}}_{ab}=H^{(R_b-R_a)}_{\mu_a\nu_b}.
 \]
 
-Three implementation details from \code{fragment\_hamiltonian}:
+Three implementation details from \code{build\_fragment\_hamiltonian}:
 
 \begin{itemize}
 \item \textbf{Cost.} Only the orbital rows and the $R$ vectors the fragment needs
@@ -290,7 +348,7 @@ Wannier function for the same state carries 22.9\,\% -- which is exactly why the
 fragment and the frontier differ slightly in \code{WANNIER\_NOTES.md} \S6: the
 difference is the localisation penalty, not an error.
 
-\code{local\_model.d\_character(model)} is the diagnostic: $|c_{\mu s}|^2$ summed
+\code{d\_weights(model)} is the diagnostic: $|c_{\mu s}|^2$ summed
 over the $l=2$ states, per fragment eigenstate. It is 1 for a pure metal state,
 $\sim$0 for a ligand state, and its ordering is what the alternative of step 5
 uses.
@@ -298,7 +356,7 @@ uses.
 \section*{7\quad Step 5 -- the extraction itself}
 
 \begin{center}
-\code{energies, vectors, chosen = local\_model.highest\_states(}\\
+\code{energies, vectors, chosen = local\_model.selection(}\\
 \code{model.eigenvalues, model.eigenvectors, count=5)}
 \end{center}
 
@@ -315,19 +373,19 @@ questions:
 \toprule
 function & picks by & used for \\
 \midrule
-\code{highest\_states} & \textbf{energy} (top \code{count}) & the frontier subspace: $H_{loc}$, $n_{occ}$, the AB DOS \\
-\code{character\_groups} & \textbf{$d$ weight} (top \code{count}, next \code{count}, rest) & the AB / B / ligand partition behind the DOS and COHP panels \\
+\code{selection} & \textbf{energy} (top \code{count}) & the frontier subspace: $H_{loc}$, $n_{occ}$, the AB DOS \\
+\code{partition\_by\_character} & \textbf{$d$ weight} (top \code{count}, next \code{count}, rest) & the AB / B / ligand partition behind the DOS and COHP panels \\
 \bottomrule
 \end{tabularx}
 \end{center}
 
-\code{character\_groups} must sort by character because its job is to find the
+\code{partition\_by\_character} must sort by character because its job is to find the
 \emph{bonding} partners, and those sit at the bottom of the manifold where an
 energy cut would never look. \code{count} is reused for both blocks, which is
 legitimate: the number of antibonding states equals the number of bonding ones,
 and both equal the number of $d$ orbitals.
 
-\code{analysis.fragment\_report} prints three residuals worth reading:
+\code{reports.report\_fragment} prints three residuals worth reading:
 $\max|H-H^\dagger|$, $\|HV-VE\|$ and $\max_\mu|\sum|c|^2-1|$. Typical values are
 $10^{-16}$, $10^{-14}$, $10^{-15}$; a non-zero third entry means the \code{eigh}
 did not produce a complete basis, which in practice means the fragment matrix was
@@ -341,8 +399,8 @@ contract them, each chosen eigenvector becomes a function of $k$:
 U_{\mu s}(k)=\sum_{a:\,(\mu,R_a)}\overline{c_{as}}\;e^{+2\pi i\,k\cdot R_a},
 \qquad (n_k,\,n_{\mathrm{orb}},\,5).
 \]
-\code{bloch\_columns} builds this over the \textbf{full} \code{.amn} orbital set,
-so rows the fragment does not touch stay zero and \code{operators.k\_to\_R} can
+\code{reembed\_columns} builds this over the \textbf{full} \code{.amn} orbital set,
+so rows the fragment does not touch stay zero and \code{real\_space.to\_real\_space} can
 consume it without reindexing.
 
 The two signs are the classic trap, and the docstring records the measurement:
@@ -369,7 +427,7 @@ G(k)=U(k)^\dagger U(k),\qquad U(k)\leftarrow U(k)\,G(k)^{-1/2},
 \]
 computed as $V\,\mathrm{diag}(\lambda^{-1/2})\,V^\dagger$ from one small
 \code{eigh} per $k$ -- and \emph{not} as a Cholesky factor, because the point is to
-be able to \emph{print} the eigenvalue spread, which \code{orthonormal\_per\_k}
+be able to \emph{print} the eigenvalue spread, which \code{lowdin\_per\_k}
 does when \code{FRONTALIER\_TIMING} is set:
 
 \begin{center}
@@ -380,7 +438,7 @@ does when \code{FRONTALIER\_TIMING} is set:
 That condition number is the honest diagnostic of how hard the rotation works:
 $\sim$1.0 for a single octahedron, $\sim$1.21 for two centres, and a runaway value
 means the fragment is growing towards linear dependence. If the smallest
-eigenvalue collapses (\code{values.min() <= 1e-8 * max}), \code{orthonormal\_per\_k}
+eigenvalue collapses (\code{values.min() <= 1e-8 * max}), \code{lowdin\_per\_k}
 \textbf{raises} instead of returning noise -- that is the ``cluster grew past
 4.5~\AA'' failure.
 
@@ -443,7 +501,7 @@ electrons per spin, 10 states & 7.9837 & 7.9837 & 7.9760 \\
 \end{tabularx}
 \end{center}
 
-\code{analysis.frontier\_report} prints the invariants that should hold
+\code{reports.report\_frontier} prints the invariants that should hold
 ($\max|H_{loc}-H_{loc}^\dagger|$, $\max|n_{occ}-n_{occ}^\dagger|$,
 $\mathrm{tr}\,n_{occ}$) and, per $k$, $\max|U^\dagger U-I|$ -- the direct
 certificate that step 7 worked.
@@ -457,9 +515,9 @@ The pipeline is checked against things that do not come out of itself:
 \toprule
 check & what it proves & function \\
 \midrule
-$H(R)$ rebuilt from $(\varepsilon,P)$ vs a written \code{\_hr.dat} & $H(R)$ is derived correctly (agrees to $10^{-15}$~eV inside the k-mesh box) & \code{hr\_dat\_check} \\
-$\max_k\|U^\dagger U-I\|$ & the rotation is a projector & \code{frontier\_report} \\
-$n_b\ge n_{\mathrm{orb}}$, model-shell completeness $>0.95$ & the dump spans the orbitals used by the model; otherwise every weight is an underestimate & \code{dump\_summary}, test \\
+$H(R)$ rebuilt from $(\varepsilon,P)$ vs a written \code{\_hr.dat} & $H(R)$ is derived correctly (agrees to $10^{-15}$~eV inside the k-mesh box) & \code{report\_hr\_dat\_check} \\
+$\max_k\|U^\dagger U-I\|$ & the rotation is a projector & \code{report\_frontier} \\
+$n_b\ge n_{\mathrm{orb}}$, model-shell completeness $>0.95$ & the dump spans the orbitals used by the model; otherwise every weight is an underestimate & \code{report\_dump}, test \\
 \bottomrule
 \end{tabularx}
 \end{center}
@@ -489,7 +547,7 @@ These come from the projwfc dumps, hence the third-decimal difference from
 
 \subsection*{12.1 The energy window}
 
-\code{local\_model.window\_frontier} keeps only the part of the columns that the
+\code{filter\_frontier\_bands} keeps only the part of the columns that the
 bands inside $[e_{\min},e_{\max}]$ can carry, then redoes the Loewdin:
 \[
 \tilde U=(P\Theta)^\dagger(P\Theta)\,U,\qquad
@@ -512,7 +570,7 @@ bands inside $[e_{\min},e_{\max}]$ can carry, then redoes the Loewdin:
 
 The second orthonormalisation must tolerate a null space -- a narrow window can
 hold fewer independent bands than states -- which is why this branch uses
-\code{spectral.orthonormal} and not \code{orthonormal\_per\_k}. It is used by
+\code{spectral.orthonormalize\_columns} and not \code{lowdin\_per\_k}. It is used by
 LaTiO$_3$, LaVO$_3$ and LuNiO$_3$ with \code{WINDOW = (EF-2, EF+4)} in absolute
 eV; in NiO it takes the fragment space from ``99.3--99.5\,\% inside the frontier''
 to principal cosines \textbf{1.000000}, with $H_{loc}$ landing within 2--4~meV.
@@ -526,7 +584,7 @@ frontier Hamiltonian.
 
 \subsection*{12.3 The spectral partition}
 
-\code{analysis.\_dressed\_columns} orthonormalises all 23 states \textbf{once, as a
+\code{spectral\_analysis.\_dressed\_fragment\_data} orthonormalises all 23 states \textbf{once, as a
 whole}, then splits them into AB / B / ligand; done group by group the partition
 property would break, and the group DOS and COHP shares would no longer add up.
 
@@ -538,12 +596,12 @@ property would break, and the group DOS and COHP shares would no longer add up.
 symptom & diagnostic \\
 \midrule
 occupations too small, $e_g\approx0.45$ instead of 0.52 & Loewdin done on the $k$-average; \\
- & $\max_k\|U^\dagger U-I\|\gg10^{-12}$ in \code{frontier\_report} \\
-on-site energies off by $\sim$0.5~eV & wrong sign / missing conjugation in \code{bloch\_columns}; \\
- & compare \code{k\_to\_R(transform=U)[m,m]} with the fragment eigenvalues \\
+ & $\max_k\|U^\dagger U-I\|\gg10^{-12}$ in \code{report\_frontier} \\
+on-site energies off by $\sim$0.5~eV & wrong sign / missing conjugation in \code{reembed\_columns}; \\
+ & compare \code{real\_space.real\_space\_hamiltonian(..., transform=U)[m,m]} with the fragment eigenvalues \\
 state spread over every cell in \code{spatial} & conjugated the wrong factor there; total weight per state $\ll1$ \\
 \code{ValueError: linearly dependent} & radius too large: the 5 ``most d-like'' states stop being antibonding; the overlap spectrum collapses at some $k$ \\
-every weight underestimates & \code{nbnd < norb} in the nscf; \code{dump\_summary} warns, the completeness test fails \\
+every weight underestimates & \code{nbnd < norb} in the nscf; \code{report\_dump} warns, the completeness test fails \\
 \bottomrule
 \end{tabularx}
 \end{center}
@@ -556,15 +614,18 @@ every weight underestimates & \code{nbnd < norb} in the nscf; \code{dump\_summar
 step & function & file \\
 \midrule
 shell & \code{coordination\_shell}, \code{expand\_atoms}, \code{resolve\_atoms} & \code{fragments.py} \\
-basis & \code{fragment\_states}, \code{FragmentState.label} & \code{local\_model.py} \\
-cluster $H$ & \code{fragment\_hamiltonian}, \code{operators.hamiltonian} & \code{local\_model.py}, \code{operators.py} \\
-diagonalise & \code{diagonalise}, \code{mixing}, \code{shell\_mixing}, \code{d\_character} & \code{local\_model.py} \\
-pick & \code{highest\_states}, \code{character\_groups} & \code{local\_model.py} \\
-Bloch columns & \code{bloch\_columns}, \code{overlap} & \code{local\_model.py} \\
-orthonormalise & \code{orthonormal\_per\_k}, \code{spectral.orthonormal} & \code{local\_model.py}, \code{spectral.py} \\
-dress & \code{Frontier}, \code{frontier}, \code{window\_frontier} & \code{local\_model.py} \\
-report & \code{fragment\_report}, \code{frontier\_report}, \code{hr\_dat\_check} & \code{analysis.py} \\
-drive & settings + \code{figures()} + \code{main()} & \code{<material>/run\_nloc.py} \\
+basis & \code{build\_fragment\_states}, \code{FragmentBasisState.label} & \code{fragment\_model.py} \\
+cluster $H$ & \code{build\_fragment\_hamiltonian}, \code{real\_space\_hamiltonian} & \code{fragment\_model.py}, \code{real\_space.py} \\
+diagonalise & \code{diagonalize\_hamiltonian}, \code{shell\_weights}, \code{d\_weights} & \code{fragment\_model.py} \\
+pick & \code{DirectIndex}, \code{ByCharacter}, \code{EnergyWindow}, \code{Chain} & \code{state\_selector.py} \\
+Bloch columns & \code{reembed\_columns}, \code{k\_averaged\_overlap} & \code{fragment\_model.py} \\
+orthonormalise & \code{lowdin\_per\_k}, \code{spectral.orthonormalize\_columns}, \code{builder.lowdin\_window} & \code{fragment\_model.py}, \code{spectral.py} \\
+dress & \code{FrontierModel}, \code{build\_frontier\_model}, \code{filter\_frontier\_bands} & \code{fragment\_model.py} \\
+report & \code{report\_fragment}, \code{report\_frontier}, \code{report\_hr\_dat\_check} & \code{reports.py} \\
+source / result & \code{StateSource}, \code{StateResult}, \code{StateBuilder} & \code{state\_builder/} \\
+spectra & \code{build\_pdos}, \code{build\_cohp}, \code{frontier\_spectra} & \code{spectral\_analysis.py} \\
+plots & \code{plot\_pdos}, \code{plot\_cohp}, \code{plot\_dressed}, \code{plot\_levels}, \code{plot\_frontier} & \code{plots.py} \\
+drive & top-level settings + explicit pipeline & \code{<material>/run\_nloc.py} \\
 \bottomrule
 \end{tabularx}
 \end{center}
@@ -597,6 +658,17 @@ calculation data. \code{tests/integration/frontalier/} covers KCuF$_3$, NiO and
 LaTiO$_3$ and skips when \code{FRONTALIER\_DATA} does not point at the material
 folders, so a clean \code{pytest} run on a clone without the data is not
 evidence that the construction still reproduces the reference numbers.
+\item \textbf{Frontier results are not atomic dumps.} Reloading a written
+frontier result as a \code{StateSource} reproduces its $H(R)$ and state labels,
+but its \code{.amn} has no atomic labels: fragment, PDOS and COHP operations
+must refuse it clearly. Writes never overwrite existing files unless
+\code{force=True}.
+\item \textbf{Performance.} The H(R) check and the large \code{.amn}
+parse are disk- and contraction-bound; \code{docs/performance.md} lists the
+measured hot spots on LaTiO$_3$, LaVO$_3$ and LuNiO$_3$. Set
+\code{CHECK\_HR\_DAT = False} in a script when the verification is not wanted,
+and avoid recomputing full $(n_{\mathrm{orb}}\times n_{\mathrm{orb}})$ matrices for
+reports that only need selected blocks.
 \item \textbf{This note.} The two copies (\code{.md} and \code{.pdf}) are
 typeset separately and kept in step by hand; merging them on a single source is
 the obvious cleanup.

@@ -2,35 +2,75 @@
 frontalier
 ==========
 
-Small tools to read a Quantum ESPRESSO / wannier90 dump and build local
-frontier models from it.
+Tools to read a Quantum ESPRESSO or Wannier90 state source, build local
+frontier models from chemical fragments, and write the resulting states and
+effective Hamiltonian back to disk.
 
 Design rules
 ------------
 * One module, one job.
-* Data in, data out: functions take arrays and return arrays.
-  Nothing prints inside the numerics.
-* 0-based indices everywhere inside the library; 1-based only at the file
-  boundary (the .amn header and the .kpt/.eig columns).
-* Conventions are stated once, in `qe_dump`, and nowhere else.
+* Data in, data out: numerical modules take arrays/dataclasses and return
+  arrays/dataclasses; printing belongs to ``reports`` and the drivers.
+* 0-based indices inside the library; 1-based indices at file boundaries.
+* Conventions are stated in ``atomic_orbitals``, ``projector_io`` and
+  ``state_builder``.
 
-Modules
--------
-orbitals    which row of a projector file is which atomic orbital
-qe_dump     readers for <prefix>.kpt / .eig / .amn
-operators   the k -> R transform: occupation matrix and Hamiltonian
-structure   the cell, read from a pw input file with pymatgen
-fragments   coordination shells: which atoms surround a chosen atom
-local_model the fragment Hamiltonian and its sub-diagonalisation
-wannier     readers for <prefix>.eig / _u.mat, and the same PwDump from them
-spectral    DOS, projected DOS and COHP out of energies and projectors
-frames      the same spectra as DataFrames, for the driver to plot itself
-spatial     where a state lives: weights per atom image and distance shell
-analysis    the pipeline: a dump in, the standard report out
-plots       drawing helpers; anything here can be replaced by the driver
-report      the only module that prints
+Main API
+--------
+``state_builder``
+    ``StateBuilder``, ``StateSource`` and ``StateResult``.
+``state_selector``
+    ``DirectIndex``, ``ByCharacter``, ``EnergyWindow`` and ``Chain``.
+``fragment_model``
+    ``FragmentModel``, ``FrontierModel`` and the re-embedding/Loewdin kernels.
+``spectral_analysis`` and ``pdos``
+    DOS/PDOS/COHP frames and explicit PDOS/COHP group definitions.
+``reports``
+    Human-readable reports for sources, fragments and frontier models.
 """
 
-__all__ = ["orbitals", "qe_dump", "operators", "structure", "fragments",
-           "local_model", "wannier", "spectral", "frames", "spatial",
-           "analysis", "plots", "report"]
+from .state_builder import (
+    FrontierMetadata,
+    ReadMode,
+    StateBasis,
+    StateBuilder,
+    StateResult,
+    StateSource,
+)
+from .state_selector import (
+    ByCharacter,
+    Chain,
+    DirectIndex,
+    EnergyWindow,
+)
+
+__all__ = [
+    "atomic_orbitals",
+    "projector_io",
+    "wannier90_io",
+    "real_space",
+    "structure",
+    "fragments",
+    "fragment_model",
+    "spectral",
+    "spectral_frames",
+    "spectral_analysis",
+    "pdos",
+    "spatial",
+    "formatting",
+    "reports",
+    "plots",
+    "timing",
+    "state_builder",
+    "state_selector",
+    "StateBasis",
+    "StateSource",
+    "StateResult",
+    "StateBuilder",
+    "FrontierMetadata",
+    "ReadMode",
+    "DirectIndex",
+    "ByCharacter",
+    "EnergyWindow",
+    "Chain",
+]

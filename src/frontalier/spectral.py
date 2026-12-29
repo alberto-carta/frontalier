@@ -1,37 +1,21 @@
-"""
-DOS, projected DOS and COHP, from eigenvalues and projectors.
+"""DOS, projected DOS, COHP, and chemical potential from state projectors.
 
-Everything is a weighted sum of Gaussians centred on the band energies, so the
-only inputs are `energies` and `proj` of a `PwDump` -- the same two arrays the
-rest of the analysis uses.
+All spectra are weighted sums of Gaussians centred on band energies, so the
+only inputs are ``energies`` and ``projectors`` of a state basis.  Weights are
+normalised per spin channel; every curve is multiplied by ``spin_degeneracy``,
+so integrating a DOS gives electrons per cell.
 
-Conventions
------------
-* The stored weights are per spin channel, so every curve is multiplied by
-  `dump.spin_degeneracy`; integrating a DOS over all energies then gives the
-  number of electrons per cell.
-* COHP between two orbital sets A and B is
+COHP between orbital sets A and B is
 
-      COHP_b(k) = 2 Re sum_{mu in A, nu in B} P^*_{mu b} H_{mu nu}(k) P_{nu b}
+    COHP_b(k) = 2 Re sum_{mu in A, nu in B} P^*_{mu b} H_{mu nu}(k) P_{nu b}
 
-  with H_{mu nu}(k) = sum_{b'} eps_{b'k} P_{mu b'} P^*_{nu b'}, which is the
-  projected Hamiltonian the projectors themselves define.  Substituting gives a
-  band-space expression that needs no H(R):
-
-      COHP_b(k) = 2 sum_{b'} eps_{b'k} Re[ (P_A^dag P_A)_{b b'}
-                                           (P_B^dag P_B)_{b' b} ]
-
-  Negative COHP means the A-B matrix elements lower the energy, i.e. bonding.
-  `cohp` returns COHP itself; the plots show -COHP so that bonding is positive.
-* `band_weights` gives each band to a group of states in proportion to its
-  character in that band, which is how a single COHP curve is split between the
-  bonding and the antibonding combinations (the shares sum to one per band).
+with ``H_{mu nu}(k) = sum_{b'} eps_{b'k} P_{mu b'} P^*_{nu b'}``.  Substituting
+the band-space expression avoids building H(R); negative COHP means bonding.
 """
 
 import numpy as np
 
-from . import operators, timing
-from .qe_dump import PwDump
+from . import real_space, timing
 
 
 def energy_grid(mu: float, below: float = 10.0, above: float = 8.0,
@@ -40,76 +24,89 @@ def energy_grid(mu: float, below: float = 10.0, above: float = 8.0,
     return np.arange(mu - below, mu + above + step, step)
 
 
-def _broaden(grid, energies, coefficients, sigma):
-    """sum_k sum_b coefficients[k, b] * gaussian(grid - energies[k, b]).
+def _broaden_many(grid, energies, coefficients, sigma):
+    """Gaussian-broaden several curves at once.
 
-    Bands that lie more than four sigma outside the grid are skipped, which is
-    most of them when the window is a few eV around the Fermi level.
+    ``coefficients`` has shape (nk, nbnd, n_curves) and the result has shape
+    (n_curves, len(grid)).  Computing the Gaussian once per band and applying
+    it to every curve is much cheaper than looping over curves and rebuilding
+    the same exponentials.
     """
-    result = np.zeros_like(grid)
+    coefficients = np.asarray(coefficients)
+    if coefficients.ndim == 2:
+        coefficients = coefficients[:, :, None]
+    result = np.zeros((len(grid), coefficients.shape[2]))
     norm = 1.0 / (sigma * np.sqrt(2.0 * np.pi))
     inside = ((energies.min(axis=0) < grid[-1] + 4 * sigma)
               & (energies.max(axis=0) > grid[0] - 4 * sigma))
     for band in np.flatnonzero(inside):
         offset = (grid[:, None] - energies[:, band][None, :]) / sigma
-        result += np.exp(-0.5 * offset ** 2) @ coefficients[:, band]
-    return result * norm
+        result += np.exp(-0.5 * offset ** 2) @ coefficients[:, band, :]
+    return result.T * norm
 
 
-def dos(dump: PwDump, grid: np.ndarray, sigma: float) -> np.ndarray:
+def _broaden(grid, energies, coefficients, sigma):
+    """Gaussian-broaden one curve; wrapper around :func:`_broaden_many`."""
+    return _broaden_many(grid, energies, coefficients[:, :, None], sigma)[0]
+
+
+def dos(states, grid: np.ndarray, sigma: float) -> np.ndarray:
     """Total DOS, states per eV per cell (both spins)."""
-    per_band = np.ones((dump.nk, dump.nbnd))
-    coefficients = dump.weights[:, None] * dump.spin_degeneracy * per_band
-    return _broaden(grid, dump.energies, coefficients, sigma)
+    per_band = np.ones((states.nk, states.nbnd))
+    coefficients = states.weights[:, None] * states.spin_degeneracy * per_band
+    return _broaden(grid, states.energies, coefficients, sigma)
 
 
-def projected_dos(dump: PwDump, grid: np.ndarray, sigma: float,
-                  indices) -> np.ndarray:
-    """DOS resolved on the given orbitals (0-based rows of the projector)."""
-    weight = np.sum(np.abs(dump.proj[:, :, list(indices)]) ** 2, axis=2)
-    coefficients = dump.weights[:, None] * dump.spin_degeneracy * weight
-    return _broaden(grid, dump.energies, coefficients, sigma)
+def projected_dos(states, grid: np.ndarray, sigma: float,
+                  orbital_indices) -> np.ndarray:
+    """DOS resolved on the given 0-based projector rows."""
+    weight = np.sum(
+        np.abs(states.projectors[:, :, list(orbital_indices)]) ** 2, axis=2)
+    coefficients = states.weights[:, None] * states.spin_degeneracy * weight
+    return _broaden(grid, states.energies, coefficients, sigma)
 
 
-def band_weights(dump: PwDump, columns: np.ndarray) -> np.ndarray:
-    """|(P U)_{s b}|^2 for every state s of `columns`, shape (nk, s, nbnd).
+def dos_and_projected_groups(states, grid: np.ndarray, sigma: float,
+                             rows_per_group):
+    """Total DOS and group PDOS curves in one broadening pass."""
+    groups = [list(rows) for rows in rows_per_group]
+    weights = np.empty((states.nk, states.nbnd, len(groups) + 1))
+    weights[:, :, 0] = states.weights[:, None] * states.spin_degeneracy
+    for number, rows in enumerate(groups, 1):
+        weight = (np.abs(states.projectors[:, :, rows]) ** 2).sum(axis=2)
+        weights[:, :, number] = (
+            states.weights[:, None] * states.spin_degeneracy * weight)
+    curves = _broaden_many(grid, states.energies, weights, sigma)
+    return curves[0], curves[1:]
 
-    `columns` is (nk, norb, n_states) as returned by `bloch_columns`; the
-    amplitude of state s in band b is sum_mu P_{b mu} U_{mu s}, the same
-    contraction `operators.k_to_R` applies, so that sum_b eps_b |amplitude|^2
-    reproduces the state's energy.  The transposed conjugation
-    sum_mu conj(U_{mu s}) P_{b mu} is a different object: it scrambles the band
-    attribution and moves the states by about 1 eV.
+
+def band_weights(states, columns: np.ndarray) -> np.ndarray:
+    """|(P U)_{s b}|^2 for every selected state s and band b.
+
+    ``columns`` has shape (nk, norb, n_states).  The contraction is
+    ``sum_mu P_{b mu} U_{mu s}``; ``sum_b eps_b |amplitude|^2`` then reproduces
+    the state energy, unlike the transposed conjugation.
     """
-    amplitude = np.einsum("kbm,kmn->knb", dump.proj, columns)
-    return np.abs(amplitude) ** 2
+    # Batched matmul: (nk,nbnd,norb) @ (nk,norb,nstates) -> (nk,nbnd,nstates).
+    amplitude = np.matmul(states.projectors, columns)
+    return np.abs(amplitude.transpose(0, 2, 1)) ** 2
 
 
-def state_dos(dump: PwDump, grid: np.ndarray, sigma: float,
+def state_dos(states, grid: np.ndarray, sigma: float,
               columns: np.ndarray) -> np.ndarray:
-    """DOS of each state in `columns`, shape (n_states, len(grid))."""
-    weight = band_weights(dump, columns)
-    spectra = np.empty((weight.shape[1], len(grid)))
-    for state in range(weight.shape[1]):
-        coefficients = (dump.weights[:, None] * dump.spin_degeneracy
-                        * weight[:, state, :])
-        spectra[state] = _broaden(grid, dump.energies, coefficients, sigma)
-    return spectra
+    """DOS of each state column, shape (n_states, len(grid))."""
+    weight = band_weights(states, columns)
+    coefficients = (
+        states.weights[:, None, None] * states.spin_degeneracy
+        * np.transpose(weight, (0, 2, 1)))
+    return _broaden_many(grid, states.energies, coefficients, sigma)
 
 
-def orthonormal(dump: PwDump, columns: np.ndarray) -> np.ndarray:
-    """Loewdin-orthonormalised columns, one rotation per k, null space dropped.
+def orthonormalize_columns(columns: np.ndarray) -> np.ndarray:
+    """Loewdin-orthonormalise columns at every k, zeroing null directions.
 
-    A set of states is only a partial DOS once it is orthonormal.  Fragment
-    states are not (they share ligand orbitals), so their per-state weights
-    overcount and the rotation is what makes the curves additive.
-
-    The null space has to be tolerated here, which is why this is a
-    pseudo-inverse and not `local_model.orthonormal_per_k`: a fragment built
-    from several cells contains the same Wannier function in different cells,
-    and in the Bloch picture those are one function up to a phase.  In NiO the
-    23 states of one octahedron are rank 11 at every k, so the redundant
-    directions carry no spectral weight and are zeroed.
+    A pseudo-inverse is used here (not :func:`fragment_model.lowdin_per_k`)
+    because a band window can carry fewer independent bands than model states.
     """
     gram = np.einsum("kma,kmb->kab", columns.conj(), columns)
     values, vectors = np.linalg.eigh(gram)
@@ -119,62 +116,69 @@ def orthonormal(dump: PwDump, columns: np.ndarray) -> np.ndarray:
     return np.einsum("kmn,knp->kmp", columns, rotation)
 
 
-def group_dos(dump: PwDump, grid: np.ndarray, sigma: float,
-              columns: np.ndarray, states) -> np.ndarray:
-    """DOS summed over the states `states` of `columns`."""
-    weight = band_weights(dump, columns)[:, list(states), :].sum(axis=1)
-    coefficients = dump.weights[:, None] * dump.spin_degeneracy * weight
-    return _broaden(grid, dump.energies, coefficients, sigma)
+def group_dos(states, grid: np.ndarray, sigma: float,
+              columns: np.ndarray, states_indices) -> np.ndarray:
+    """DOS summed over the selected state indices of ``columns``."""
+    spectra = state_dos(states, grid, sigma, columns)
+    return spectra[list(states_indices)].sum(axis=0)
 
 
-def cohp(dump: PwDump, grid: np.ndarray, sigma: float,
-         rows, cols, weight: np.ndarray = None) -> np.ndarray:
-    """COHP between the orbital sets `rows` and `cols` (0-based).
-
-    `weight`, if given, is a (nk, nbnd) array multiplying the contribution of
-    each band -- this is how a group of states is given its share of the bond
-    (see `band_weights`).
-    """
-    first = dump.proj[:, :, list(rows)]
-    second = dump.proj[:, :, list(cols)]
-
-    # (P_A^dag P_A)_{b b'} and (P_B^dag P_B)_{b b'}, summed over the orbitals
+def cohp_per_band(states, rows, columns) -> np.ndarray:
+    """COHP per (k, band) between two orbital sets, shape (nk, nbnd)."""
+    first = states.projectors[:, :, list(rows)]
+    second = states.projectors[:, :, list(columns)]
     left = np.einsum("kbx,kcx->kbc", first.conj(), first)
     right = np.einsum("kbx,kcx->kbc", second.conj(), second)
-    per_band = 2.0 * np.einsum("kbc,kc,kcb->kb", left, dump.energies,
-                               right).real
-    if weight is not None:
-        per_band = per_band * weight
-
-    coefficients = dump.weights[:, None] * dump.spin_degeneracy * per_band
-    return _broaden(grid, dump.energies, coefficients, sigma)
+    return 2.0 * np.einsum(
+        "kbc,kc,kcb->kb", left, states.energies, right).real
 
 
-def character_split(dump: PwDump, columns: np.ndarray, states, rows,
-                    threshold: float = 0.5) -> float:
-    """Fraction of the weight of `states` that sits in `rows`-dominated bands.
+def cohp_curves(states, grid: np.ndarray, sigma: float, rows, columns,
+                weight_arrays=()) -> np.ndarray:
+    """Broaden the total COHP and any weighted shares in one pass.
 
-    Each band is classified once, k-averaged: it counts as dominated by `rows`
-    when their projection weight is above `threshold`.  Unlike an energy cut
-    this needs no knowledge of where the manifolds are.
+    Returns an array of shape ``(1 + len(weight_arrays), len(grid))``; row 0
+    is the total COHP, the other rows multiply the same band-space COHP by
+    each per-(k, band) weight before broadening.
     """
-    character = (np.abs(dump.proj[:, :, list(rows)]) ** 2).sum(axis=2)
-    per_band = np.einsum("k,kb->b", dump.weights, character)
-    weight = np.einsum("k,ksb->sb", dump.weights, band_weights(dump, columns))
-    share = weight[list(states)].sum(axis=0)
+    per_band = cohp_per_band(states, rows, columns)
+    base = states.weights[:, None] * states.spin_degeneracy * per_band
+    columns_coeff = [base]
+    for weight in weight_arrays:
+        columns_coeff.append(base * np.asarray(weight))
+    coefficients = np.stack(columns_coeff, axis=2)
+    return _broaden_many(grid, states.energies, coefficients, sigma)
+
+
+def cohp(states, grid: np.ndarray, sigma: float,
+         rows, columns, weight: np.ndarray = None) -> np.ndarray:
+    """COHP between orbital rows ``rows`` and ``columns`` (0-based)."""
+    weights = () if weight is None else (weight,)
+    return cohp_curves(states, grid, sigma, rows, columns, weights)[-1 if weight is not None else 0]
+
+
+def character_split(states, columns: np.ndarray, state_indices, rows,
+                    threshold: float = 0.5) -> float:
+    """Fraction of the states' weight that sits in ``rows``-dominated bands."""
+    character = (np.abs(states.projectors[:, :, list(rows)]) ** 2).sum(axis=2)
+    per_band = np.einsum("k,kb->b", states.weights, character)
+    weight = np.einsum(
+        "k,ksb->sb", states.weights, band_weights(states, columns))
+    share = weight[list(state_indices)].sum(axis=0)
     return float(share[per_band > threshold].sum() / share.sum())
 
 
 def running_integral(grid: np.ndarray, curve: np.ndarray) -> np.ndarray:
     """Cumulative integral of a spectrum on a uniform grid."""
-    return np.concatenate([[0.0],
-                           np.cumsum(0.5 * (curve[1:] + curve[:-1])
-                                     * np.diff(grid))])
+    return np.concatenate([
+        [0.0],
+        np.cumsum(0.5 * (curve[1:] + curve[:-1]) * np.diff(grid)),
+    ])
 
 
 def integrate(grid: np.ndarray, curve: np.ndarray,
               energy: float = None) -> float:
-    """Integral of a spectrum up to the absolute energy `energy`."""
+    """Integral of a spectrum up to the absolute energy ``energy``."""
     stop = len(grid) if energy is None else np.searchsorted(grid, energy) + 1
     if stop < 2:
         return 0.0
@@ -182,41 +186,26 @@ def integrate(grid: np.ndarray, curve: np.ndarray,
 
 
 def at_energy(grid: np.ndarray, curve: np.ndarray, energy: float) -> float:
-    """Value of a spectrum at the absolute energy `energy`."""
+    """Value of a spectrum at the absolute energy ``energy``."""
     return float(np.interp(energy, grid, curve))
 
 
-def filled_states(dump: PwDump, mu: float, kT: float) -> float:
-    """Electrons per spin channel below `mu` at temperature `kT`."""
-    occupations = operators.fermi_dirac(dump.energies, mu, kT)
-    return float(np.sum(dump.weights[:, None] * occupations))
+def filled_states(states, mu: float, kT: float) -> float:
+    """Electrons per spin channel below ``mu`` at temperature ``kT``."""
+    occupations = real_space.fermi_dirac(states.energies, mu, kT)
+    return float(np.sum(states.weights[:, None] * occupations))
 
 
-def chemical_potential(dump: PwDump, electrons: float, kT: float,
+def chemical_potential(states, electrons: float, kT: float,
                        verbose: bool = True, xtol: float = 1e-8) -> float:
-    """The `mu` at which the bands hold `electrons` per spin channel.
-
-    An insulator does not need this: any `mu` in the gap gives the same
-    occupations.  A metal does.  The Fermi energy QE prints belongs to QE's own
-    smearing width (`degauss`, 0.02 Ry = 0.27 eV by default), and feeding it to
-    a 300 K Fermi function shifts every partially filled state near E_F; here
-    the count is made to come out right at the temperature the analysis uses.
-
-    `electrons` is the count *per spin channel*, so half of what QE prints for
-    a non-magnetic run (41 electrons in SrVO3 -> 20.5).
-
-    Brent's method (scipy) rather than bisection: the count is monotone in `mu`,
-    so it converges in ~10 evaluations instead of ~50.  Without scipy the same
-    bracket is bisected.  `verbose` prints every evaluation (default: on when
-    FRONTALIER_TIMING is set).
-    """
-    low = float(dump.energies.min()) - 1.0
-    high = float(dump.energies.max()) + 1.0
+    """The ``mu`` at which the bands hold ``electrons`` per spin channel."""
+    low = float(states.energies.min()) - 1.0
+    high = float(states.energies.max()) + 1.0
     calls = [0]
 
     def excess(mu):
         calls[0] += 1
-        value = filled_states(dump, mu, kT) - electrons
+        value = filled_states(states, mu, kT) - electrons
         if verbose:
             print(f"    [{calls[0]:2d}] mu = {mu:10.5f} eV   N = "
                   f"{value + electrons:10.5f}   ({value:+.3e})", flush=True)
@@ -227,7 +216,7 @@ def chemical_potential(dump: PwDump, electrons: float, kT: float,
         with timing.stage(f"chemical potential   ({electrons:g} electrons per "
                           f"spin, kT = {kT} eV)"):
             root = float(brentq(excess, low, high, xtol=xtol, maxiter=200))
-    except ImportError:                      # scipy is optional
+    except ImportError:
         timing.banner("chemical potential   (bisection, scipy missing)")
         for _ in range(200):
             middle = 0.5 * (low + high)
@@ -237,6 +226,6 @@ def chemical_potential(dump: PwDump, electrons: float, kT: float,
                 high = middle
         root = 0.5 * (low + high)
     if verbose:
-        print(f"    chemical potential {root:.6f} eV after {calls[0]} evaluations"
-              f"   (bracket {low:.4f} .. {high:.4f})", flush=True)
+        print(f"    chemical potential {root:.6f} eV after {calls[0]} "
+              f"evaluations   (bracket {low:.4f} .. {high:.4f})", flush=True)
     return root

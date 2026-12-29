@@ -24,11 +24,13 @@ QUIET = os.environ.get("FRONTALIER_QUIET", "").strip() not in ("", "0")
 ENABLED = not QUIET
 WIDTH = 74
 STAGES = []          # [(title, seconds)] in the order they ran
+_DEPTH = [0]         # nesting depth; only top-level stages enter the summary
 
 
 def reset():
     """Forget the recorded stages (a test wants a clean summary)."""
     del STAGES[:]
+    _DEPTH[0] = 0
 
 
 def banner(title):
@@ -42,24 +44,46 @@ def record(title, seconds):
 
 @contextmanager
 def stage(title):
-    """Banner before, elapsed time and a record after."""
+    """Banner before, elapsed time and a record after.
+
+    Nested stages still print their banner and ``done in`` line, but only the
+    outermost stage is recorded for :func:`summary`.  Otherwise a parent stage
+    and its children would both be counted and the total could exceed the wall
+    time by a large factor.
+    """
+    outer = _DEPTH[0] == 0
+    _DEPTH[0] += 1
     banner(title)
     start = time.perf_counter()
-    yield
-    elapsed = time.perf_counter() - start
-    record(title, elapsed)
-    print(f"   done in {elapsed:.2f} s", flush=True)
+    try:
+        yield
+    finally:
+        elapsed = time.perf_counter() - start
+        _DEPTH[0] -= 1
+        if outer:
+            record(title, elapsed)
+        print(f"   done in {elapsed:.2f} s", flush=True)
 
 
 @contextmanager
 def timed(label):
-    """A single line and a record, for calls that sit inside an expression."""
+    """A single line and a record, for calls that sit inside an expression.
+
+    Like :func:`stage`, nested calls print but do not double-count in the
+    summary.  Only top-level calls are recorded.
+    """
+    outer = _DEPTH[0] == 0
+    _DEPTH[0] += 1
     start = time.perf_counter()
-    yield
-    elapsed = time.perf_counter() - start
-    record(label, elapsed)
-    if not QUIET:
-        print(f"   {label:<52s}{elapsed:7.2f} s", flush=True)
+    try:
+        yield
+    finally:
+        elapsed = time.perf_counter() - start
+        _DEPTH[0] -= 1
+        if outer:
+            record(label, elapsed)
+        if not QUIET:
+            print(f"   {label:<52s}{elapsed:7.2f} s", flush=True)
 
 
 def timed_call(label, function, *args, **kwargs):

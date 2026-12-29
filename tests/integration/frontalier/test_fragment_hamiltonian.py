@@ -1,59 +1,61 @@
-"""Integration tests for local_model fragment Hamiltonians and diagonalisation."""
+"""Integration tests for fragment_model Hamiltonians and diagonalisation."""
 
 import numpy as np
 
-from frontalier import operators
+from frontalier import real_space
 
 
-def test_local_model_fragment_hamiltonian_is_hermitian(material):
+def test_fragment_model_hamiltonian_is_hermitian(material):
     """The assembled fragment Hamiltonian must be Hermitian."""
-    for model in material.models:
-        assert model.hamiltonian.shape == (model.size, model.size)
+    for fragment in material.fragments:
+        assert fragment.hamiltonian.shape == (fragment.size, fragment.size)
         assert np.allclose(
-            model.hamiltonian, model.hamiltonian.conj().T, atol=1e-10)
+            fragment.hamiltonian, fragment.hamiltonian.conj().T, atol=1e-10)
 
 
-def test_local_model_fragment_hamiltonian_matches_H_R_blocks(material):
+def test_fragment_model_hamiltonian_matches_H_R_blocks(material):
     """Fragment entries must equal H(R_b - R_a) for the state cell images."""
-    for model in material.models:
-        indices = sorted({state.orbital.index for state in model.states})
+    for fragment in material.fragments:
+        indices = sorted({
+            state.orbital.index for state in fragment.basis_states})
 
         # Check an origin-ligand and a ligand-ligand pair: this catches a
         # wrong cell image or orbital index in the assembled matrix.
         for row, column in ((0, 5), (5, 20)):
-            first = model.states[row]
-            second = model.states[column]
+            first = fragment.basis_states[row]
+            second = fragment.basis_states[column]
             offset = tuple(
                 int(value) for value in np.subtract(second.image, first.image))
-            block = operators.hamiltonian(
-                material.dump, R=offset, orbital_indices=indices)
+            block = real_space.real_space_hamiltonian(
+                material.source, R=offset, orbital_indices=indices)
             expected = block[
                 indices.index(first.orbital.index),
                 indices.index(second.orbital.index),
             ]
-            assert abs(model.hamiltonian[row, column] - expected) < 1e-9
+            assert abs(fragment.hamiltonian[row, column] - expected) < 1e-9
 
 
-def test_local_model_diagonalisation_gives_orthonormal_eigenvectors(material):
+def test_fragment_model_diagonalisation_gives_orthonormal_eigenvectors(
+        material):
     """The fragment Hamiltonian must be diagonalised with orthonormal vectors."""
-    for model in material.models:
+    for fragment in material.fragments:
         residual = np.linalg.norm(
-            model.hamiltonian @ model.eigenvectors
-            - model.eigenvectors * model.eigenvalues
+            fragment.hamiltonian @ fragment.eigenvectors
+            - fragment.eigenvectors * fragment.eigenvalues
         )
         assert residual < 1e-9
         assert np.allclose(
-            model.eigenvectors.conj().T @ model.eigenvectors,
-            np.eye(model.size),
+            fragment.eigenvectors.conj().T @ fragment.eigenvectors,
+            np.eye(fragment.size),
             atol=1e-10,
         )
-        assert np.all(np.diff(model.eigenvalues) >= -1e-10)
+        assert np.all(np.diff(fragment.eigenvalues) >= -1e-10)
 
 
-def test_local_model_fragment_levels_match_reference(material):
+def test_fragment_model_levels_match_reference(material):
     """The five highest fragment levels must reproduce the reference values."""
     reference = material.reference
 
-    for model in material.models:
+    for fragment in material.fragments:
         assert np.allclose(
-            model.eigenvalues[-5:], reference.frontier_levels, atol=0.01)
+            fragment.eigenvalues[-5:], reference.frontier_levels, atol=0.01)

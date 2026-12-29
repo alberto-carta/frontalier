@@ -21,23 +21,23 @@ Two properties make the fractions trustworthy:
   represent.  It is printed next to the fractions, so a state the projectors
   miss shows up as a total below 1 instead of as a wrong distribution.
 
-The same function serves Wannier functions (amplitudes from `_u.mat`) and the
-cluster states (amplitudes from `local_model.bloch_columns`), which is what
-makes the two comparable.
+The same function serves Wannier functions (amplitudes from ``_u.mat``) and the
+cluster states (amplitudes from ``fragment_model.reembed_columns``), which is
+what makes the two comparable.
 """
 
 import itertools
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
 from pymatgen.core import Structure
 
-from .qe_dump import PwDump, mesh_shape
+from .projector_io import mesh_shape
 
 DEFAULT_EDGES = (0.6, 2.5, 3.6, 5.2)
 
 
-def mesh_cells(dump: PwDump) -> np.ndarray:
+def mesh_cells(states: Any) -> np.ndarray:
     """The lattice translations dual to the k mesh, shape (nk, 3).
 
     A Fourier transform on the mesh cannot tell apart cells that differ by a
@@ -45,11 +45,11 @@ def mesh_cells(dump: PwDump) -> np.ndarray:
     three directions are counted separately, so a 3x3x5 tetragonal mesh gives
     45 cells and not a cube.
     """
-    shape = mesh_shape(dump)
+    shape = mesh_shape(states.kfrac, states.weights)
     return np.array(list(itertools.product(*(range(n) for n in shape))))
 
 
-def orbital_coefficients(dump: PwDump, amplitudes: np.ndarray) -> np.ndarray:
+def orbital_coefficients(states: Any, amplitudes: np.ndarray) -> np.ndarray:
     """C[n, mu, R] = <n|phi_{mu R}>, shape (n_states, n_orb, n_cells).
 
     `amplitudes` is <b|n> per k, shape (nk, n_states, nbnd) -- the same array
@@ -65,20 +65,22 @@ def orbital_coefficients(dump: PwDump, amplitudes: np.ndarray) -> np.ndarray:
     0.58 for a state built from one octahedron), because the two factors are
     then in opposite gauges.
     """
-    if amplitudes.shape[0] != dump.nk or amplitudes.shape[2] != dump.nbnd:
+    if amplitudes.shape[0] != states.nk or amplitudes.shape[2] != states.nbnd:
         raise ValueError(f"amplitudes have shape {amplitudes.shape}, "
-                         f"expected ({dump.nk}, n_states, {dump.nbnd})")
-    band_sum = np.einsum("knb,kbm->knm", amplitudes, dump.proj.conj())
-    phase = np.exp(-2j * np.pi * (dump.kfrac @ mesh_cells(dump).T))
-    return np.einsum("k,knm,kr->nmr", dump.weights, band_sum, phase)
+                         f"expected ({states.nk}, n_states, {states.nbnd})")
+    band_sum = np.matmul(amplitudes, states.projectors.conj())
+    phase = np.exp(-2j * np.pi * (states.kfrac @ mesh_cells(states).T))
+    return np.einsum("k,knm,kr->nmr", states.weights, band_sum, phase)
 
 
-def orbital_atoms(dump: PwDump) -> np.ndarray:
-    """0-based cell site of every .amn row."""
-    return np.array([orbital.atom - 1 for orbital in dump.orbitals])
+def orbital_atoms(states: Any) -> np.ndarray:
+    """0-based cell site of every projector row."""
+    if states.atomic_orbitals is None:
+        raise ValueError("spatial analysis needs atomic-orbital labels")
+    return np.array([orbital.atom - 1 for orbital in states.atomic_orbitals])
 
 
-def atom_weights(dump: PwDump, coefficients: np.ndarray) -> np.ndarray:
+def atom_weights(states: Any, coefficients: np.ndarray) -> np.ndarray:
     """Weight of each state on each atom of the cell, shape (n_states, natoms).
 
     Summed over the orbitals of the atom and over all its images, so the column
@@ -86,19 +88,19 @@ def atom_weights(dump: PwDump, coefficients: np.ndarray) -> np.ndarray:
     which atom a state is centred on.
     """
     weight = np.abs(coefficients) ** 2
-    atom = orbital_atoms(dump)
+    atom = orbital_atoms(states)
     table = np.zeros((weight.shape[0], int(atom.max()) + 1))
     for index, site in enumerate(atom):
         table[:, site] += weight[:, index, :].sum(axis=1)
     return table
 
 
-def centre_atoms(dump: PwDump, coefficients: np.ndarray) -> np.ndarray:
+def centre_atoms(states: Any, coefficients: np.ndarray) -> np.ndarray:
     """Per state, the 0-based site carrying the largest weight."""
-    return atom_weights(dump, coefficients).argmax(axis=1)
+    return atom_weights(states, coefficients).argmax(axis=1)
 
 
-def atom_cell_weights(dump: PwDump, coefficients: np.ndarray) -> np.ndarray:
+def atom_cell_weights(states: Any, coefficients: np.ndarray) -> np.ndarray:
     """(n_states, n_atoms, n_cells) weight of every state on every atom image.
 
     This is the "one number per (atom, R)" table: `table[state, atom, cell]` is
@@ -106,14 +108,14 @@ def atom_cell_weights(dump: PwDump, coefficients: np.ndarray) -> np.ndarray:
     question "does the state stay in the neighbouring cells or not".
     """
     weight = np.abs(coefficients) ** 2
-    atom = orbital_atoms(dump)
+    atom = orbital_atoms(states)
     table = np.zeros((weight.shape[0], int(atom.max()) + 1, weight.shape[2]))
     for index, site in enumerate(atom):
         table[:, site, :] += weight[:, index, :]
     return table
 
 
-def atom_cell_distances(structure: Structure, dump: PwDump,
+def atom_cell_distances(structure: Structure, states: Any,
                         site: int) -> np.ndarray:
     """(n_atoms, n_cells) distance of every atom image from site `site`.
 
@@ -121,16 +123,17 @@ def atom_cell_distances(structure: Structure, dump: PwDump,
     (atom, cell) says how far that image is and how much of the state sits on
     it, which is the whole "where does this function live" question.
     """
-    positions = _folded_positions(structure, dump, site)
+    positions = _folded_positions(structure, states, site)
     distance = np.linalg.norm(positions, axis=-1)          # (n_orb, n_cells)
-    atom = orbital_atoms(dump)
+    atom = orbital_atoms(states)
     table = np.full((int(atom.max()) + 1, positions.shape[1]), np.inf)
     for orbital, index in enumerate(atom):
         table[index] = np.minimum(table[index], distance[orbital])
     return table
 
 
-def _folded_positions(structure: Structure, dump: PwDump, site: int) -> np.ndarray:
+def _folded_positions(structure: Structure, states: Any,
+                      site: int) -> np.ndarray:
     """Cartesian position of every orbital image, folded around `site`.
 
     The mesh cells run over 0..5, so an image can be six cells away from the
@@ -140,7 +143,7 @@ def _folded_positions(structure: Structure, dump: PwDump, site: int) -> np.ndarr
     """
     lattice = structure.lattice
     sites = np.array([s.frac_coords for s in structure])
-    offset = (sites[orbital_atoms(dump)][:, None, :] + mesh_cells(dump)[None]
+    offset = (sites[orbital_atoms(states)][:, None, :] + mesh_cells(states)[None]
               - sites[site])
     offset -= np.round(offset)
     cartesian = lattice.get_cartesian_coords(
@@ -151,7 +154,7 @@ def _folded_positions(structure: Structure, dump: PwDump, site: int) -> np.ndarr
     return np.take_along_axis(candidates, nearest[..., None, None], axis=2)[..., 0, :]
 
 
-def distance_shells(structure: Structure, dump: PwDump,
+def distance_shells(structure: Structure, states: Any,
                     coefficients: np.ndarray,
                     edges: Sequence[float] = DEFAULT_EDGES):
     """(labels, fractions, totals) of each state in distance shells.
@@ -165,14 +168,15 @@ def distance_shells(structure: Structure, dump: PwDump,
     """
     limits = np.concatenate([[0.0], np.asarray(edges, dtype=float), [np.inf]])
     weight = np.abs(coefficients) ** 2
-    centres = centre_atoms(dump, coefficients)
+    centres = centre_atoms(states, coefficients)
 
     fractions = np.zeros((weight.shape[0], len(limits) - 1))
     for site in range(len(structure)):
         rows = np.where(centres == site)[0]
         if not len(rows):
             continue
-        distance = np.linalg.norm(_folded_positions(structure, dump, site), axis=-1)
+        distance = np.linalg.norm(
+            _folded_positions(structure, states, site), axis=-1)
         for index in range(len(limits) - 1):
             inside = (distance >= limits[index]) & (distance < limits[index + 1])
             fractions[rows, index] = weight[rows][:, inside].sum(axis=1)
@@ -181,7 +185,7 @@ def distance_shells(structure: Structure, dump: PwDump,
     return _labels(limits), fractions / totals[:, None], totals
 
 
-def spread(structure: Structure, dump: PwDump,
+def spread(structure: Structure, states: Any,
            coefficients: np.ndarray) -> np.ndarray:
     """<r^2> - |<r>|^2 of each state in Angstrom^2, the wannier90 spread.
 
@@ -190,13 +194,13 @@ def spread(structure: Structure, dump: PwDump,
     spreads wannier90 prints in `_u.mat`-based runs (`nio.wout`).
     """
     weight = np.abs(coefficients) ** 2
-    centres = centre_atoms(dump, coefficients)
+    centres = centre_atoms(states, coefficients)
     values = np.zeros(weight.shape[0])
     for site in range(len(structure)):
         rows = np.where(centres == site)[0]
         if not len(rows):
             continue
-        position = _folded_positions(structure, dump, site).reshape(-1, 3)
+        position = _folded_positions(structure, states, site).reshape(-1, 3)
         part = weight[rows].reshape(len(rows), -1)
         norm = part.sum(axis=1)
         mean = (part @ position) / norm[:, None]

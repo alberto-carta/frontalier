@@ -1,7 +1,8 @@
 """
 Drawing helpers, and nothing else.
 
-The data lives in `frontalier.frames`; the figures live in the driver scripts.
+The data lives in `frontalier.spectral_frames`; the figures live in the driver
+scripts.
 What is left here is the boilerplate nobody should have to retype: an axes
 stack on the energy axis, the E - E_F furniture, a loop that plots the columns
 of a frame, and the file saver.
@@ -77,7 +78,7 @@ def decorate(ax, ylabel=None, title=None, tag="", xlabel=False, limits=None,
 def draw(ax, data, columns=None, labels=None, colors=None, widths=None,
          fill=(), background=None, sticks=None, normalize=None,
          nonnegative=True):
-    """Draw columns of a frame from `frontalier.frames` against its energy.
+    """Draw columns of a frame from `frontalier.spectral_frames` against energy.
 
     data        a frame with an "energy" column
     columns     the columns to draw (default: every column but energy/band)
@@ -126,3 +127,78 @@ def draw(ax, data, columns=None, labels=None, colors=None, widths=None,
 def save(figure, path):
     """Save a figure built by a driver and return the path."""
     return _save(figure, path)
+
+
+# ---------------------------------------------------------------------------
+#  small, explicit figure recipes used by the material scripts
+# ---------------------------------------------------------------------------
+
+def plot_pdos(frame, path, tag="ortho"):
+    """Total DOS and the requested PDOS groups."""
+    figure, (ax,) = panel(1, height=4.2)
+    draw(ax, frame, background="total")
+    decorate(ax, "states / eV / cell", "total and projected DOS", tag,
+             xlabel=True)
+    return save(figure, path)
+
+
+def plot_cohp(frame, path, tag="ortho"):
+    """-COHP and -ICOHP for the requested pair(s)."""
+    integrals = [name for name in frame.columns if name.endswith("| icohp")]
+    curves = [name for name in frame.columns if name not in integrals]
+    figure, (top, bottom) = panel(2, height=5.8, ratios=[2.2, 1.0])
+    draw(top, frame, columns=curves, nonnegative=False)
+    decorate(top, "-COHP  (eV,  bonding > 0)",
+             "COHP, total for each pair", tag, line=False)
+    draw(bottom, frame, columns=integrals, nonnegative=False)
+    decorate(bottom, "-ICOHP  (eV)", tag=tag, xlabel=True, line=False)
+    return save(figure, path)
+
+
+def plot_dressed(frame, path, tag="ortho"):
+    """DOS of the dressed fragment groups."""
+    figure, (ax,) = panel(1, height=4.2)
+    draw(ax, frame)
+    decorate(ax, "states / eV / fragment",
+             "dressed states after sub-diagonalisation", tag, xlabel=True)
+    return save(figure, path)
+
+
+def plot_levels(pdos_frame, levels_frame, path, tag="ortho"):
+    """Projected DOS on top, the sub-diagonalised levels below."""
+    figure, (top, bottom) = panel(2, height=6.6)
+    draw(top, pdos_frame, background="total")
+    decorate(top, "states / eV / cell", "total and projected DOS", tag)
+    draw(bottom, levels_frame, background="total")
+    decorate(bottom, "states / eV / cell",
+             "the sub-diagonalised levels", tag, xlabel=True)
+    return save(figure, path)
+
+
+def plot_frontier(frame, path, tag="ortho", window_frame=None, window=None):
+    """Frontier state DOS and, optionally, the band-window comparison."""
+    figure, (ax,) = panel(1, height=4.4)
+    draw(ax, frame, background="total",
+         columns=[name for name in frame.columns
+                  if name not in ("energy", "total")])
+    decorate(ax, "states / eV / cell",
+             "frontier states after Loewdin, over the total DOS", tag,
+             xlabel=True)
+    paths = [save(figure, path)]
+    if window_frame is not None and window is not None:
+        figure, (top, bottom) = panel(2, height=7.6)
+        panels = (
+            (top, frame, "no window", False),
+            (bottom, window_frame,
+             f"restricted to {window[0]:.2f} .. {window[1]:.2f} eV (absolute)",
+             True),
+        )
+        for ax, data, title, xlabel in panels:
+            draw(ax, data, background="total",
+                 columns=[name for name in data.columns
+                          if name not in ("energy", "total")])
+            decorate(ax, "states / eV / cell", title, tag, xlabel=xlabel)
+        window_path = (path.replace(".png", "_window.png")
+                       if path.endswith(".png") else path + "_window.png")
+        paths.append(save(figure, window_path))
+    return paths

@@ -1,21 +1,27 @@
 """Fixtures shared by the integration tests.
 
-The materials are loaded from the driver settings next to each calculation
-(``run_nloc.py``) and cached for the whole test session.  If the data is not
-available, the tests depending on a missing material are skipped.
+Each material is built through the explicit ``StateBuilder`` stages, using the
+same order as the material driver:
+
+read source -> detect fragments -> Hamiltonian -> diagonalise -> select ->
+re-embed -> Loewdin -> optional band window -> result.
+
+Set ``FRONTALIER_DATA`` if the material folders are not in the default location.
 """
 
-import importlib.util
 import os
+import types
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Tuple
 
+import numpy as np
 import pytest
 from pymatgen.core import Structure
 
-from frontalier import fragments, local_model, qe_dump, spectral, structure
-from frontalier.qe_dump import PwDump
+from frontalier import spectral
+from frontalier.state_builder import StateBuilder, StateResult, StateSource
+from frontalier.state_selector import DirectIndex
 
 DATA = Path(os.environ.get(
     "FRONTALIER_DATA", Path(__file__).resolve().parents[3]))
@@ -37,9 +43,6 @@ class Reference:
     window_hloc_diagonal: Optional[Tuple[float, ...]] = None
 
 
-#  The reference numbers the construction is expected to reproduce.  The
-#  drivers in the material folders remain the source of the physical settings
-#  (Fermi level, radius, selection, window).
 CASES = {
     "KCuF3": Reference(
         origin_labels=("Cu",),
@@ -76,82 +79,107 @@ CASES = {
 
 @dataclass(frozen=True)
 class Material:
-    """One loaded reference calculation and its constructed model."""
+    """One loaded reference calculation and its built frontier model."""
 
     name: str
     settings: object
     reference: Reference
-    dump: PwDump
-    cell: Structure
+    builder: StateBuilder
+    source: StateSource
+    structure: Structure
     origins: Tuple[str, ...]
-    models: Tuple[local_model.Fragment, ...]
-    frontier: local_model.Frontier
-    window: Optional[local_model.Frontier]
+    fragments: tuple
+    selected: Tuple[Tuple[int, ...], ...]
+    raw_columns: np.ndarray
+    lowdin_columns: np.ndarray
+    columns: np.ndarray
+    overlap: np.ndarray
+    result: StateResult
+    mu: float
 
 
 _CACHE = {}
 
 
+def _read_driver_settings(driver_path):
+    """Execute only the settings block of a driver script.
+
+    The material scripts are deliberately top-level pipelines, so importing
+    one would run the calculation.  Their settings are separated from the
+    pipeline by the explicit ``RUN THE PIPELINE`` marker; execute that prefix
+    to read the same physical choices the script uses.
+    """
+    text = driver_path.read_text()
+    marker = "#  RUN THE PIPELINE"
+    if marker not in text:
+        raise ValueError(f"{driver_path}: missing {marker!r} marker")
+    settings_source = text.split(marker, 1)[0]
+    module = types.ModuleType(f"settings_{driver_path.parent.name}")
+    module.__file__ = str(driver_path)
+    exec(compile(settings_source, str(driver_path), "exec"), module.__dict__)
+    return module
+
+
 def _build_material(name):
-    """Load the driver settings and build the model for one material."""
+    """Load the driver settings and build the model stage by stage."""
     directory = DATA / name
     driver_path = directory / "run_nloc.py"
     if not driver_path.exists():
         pytest.skip(f"{driver_path} not found -- set FRONTALIER_DATA")
 
-    spec = importlib.util.spec_from_file_location(f"driver_{name}", driver_path)
-    settings = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(settings)
+    settings = _read_driver_settings(driver_path)
 
-    dump = qe_dump.load(
-        str(directory / settings.PREFIX[2:]),
+    window = getattr(settings, "WINDOW", None)
+    builder = StateBuilder(
+        source_seed=str(directory / settings.PREFIX[2:]),
+        geometry=str(directory / settings.PW_INPUT[2:]),
+        fragment_origins=settings.FRAGMENT_ORIGINS,
+        fragment_radius=settings.FRAGMENT_RADIUS,
+        fragment_orbitals=settings.FRAGMENT_ORBITALS,
+        result_seed=str(directory / f"{Path(settings.PREFIX).name}_frontier"),
+    )
+    source = builder.read_source(
         spin_degeneracy=settings.SPIN_DEGENERACY,
+        warn_native_labels=False,
     )
-    cell = structure.read_structure(str(directory / settings.PW_INPUT[2:]))
-    origins = tuple(fragments.expand_atoms(cell, settings.FRAGMENT_ORIGINS))
-
-    models = tuple(
-        local_model.fragment(
-            cell, dump, origin,
-            settings.FRAGMENT_RADIUS, settings.FRAGMENT_ORBITALS,
-        )
-        for origin in origins
-    )
-
     mu = settings.FERMI_LEVEL
     if mu is None:
         mu = spectral.chemical_potential(
-            dump,
+            source,
             settings.N_ELECTRONS / settings.SPIN_DEGENERACY,
             settings.KT,
             verbose=False,
         )
 
-    frontier = local_model.frontier(
-        cell, dump, origins,
-        settings.FRAGMENT_RADIUS, settings.FRAGMENT_ORBITALS,
-        settings.FRONTIER_COUNT, mu, settings.KT,
-        models=models, verbose=False,
-    )
-
-    window = None
-    if getattr(settings, "PROJECT_WITH_WINDOW", False):
-        window = local_model.window_frontier(
-            frontier, dump,
-            settings.WINDOW[0], settings.WINDOW[1],
-            mu, settings.KT,
-        )
+    fragments = builder.detect_fragments()
+    fragments = builder.build_fragment_hamiltonians()
+    fragments = builder.diagonalize_fragments()
+    selected = builder.select_states(
+        DirectIndex((-5, -4, -3, -2, -1)))
+    raw_columns = builder.reembed(selected)
+    lowdin_columns = builder.lowdin(raw_columns)
+    columns = lowdin_columns
+    if window is not None:
+        columns = builder.project_bands(columns, window)
+        columns = builder.lowdin_window(columns)
+    result = builder.make_result(columns, selected)
 
     return Material(
         name=name,
         settings=settings,
         reference=CASES[name],
-        dump=dump,
-        cell=cell,
-        origins=origins,
-        models=models,
-        frontier=frontier,
-        window=window,
+        builder=builder,
+        source=source,
+        structure=builder.structure,
+        origins=builder.fragment_origins,
+        fragments=fragments,
+        selected=selected,
+        raw_columns=raw_columns,
+        lowdin_columns=lowdin_columns,
+        columns=columns,
+        overlap=builder.overlap,
+        result=result,
+        mu=mu,
     )
 
 
@@ -172,3 +200,9 @@ def material(request):
 def lto():
     """LaTiO3, the material with the optional band filter enabled."""
     return load_material("LaTiO3")
+
+
+@pytest.fixture(scope="session")
+def nio():
+    """NiO, used for the explicit PDOS/COHP group test."""
+    return load_material("NiO")
